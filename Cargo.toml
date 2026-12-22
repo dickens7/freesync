@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/freesync-ui",
+    "apps/freesyncd",
+    "crates/freesync-config",
+    "crates/freesync-core",
+    "crates/freesync-diagnostics",
+    "crates/freesync-discovery",
+    "crates/freesync-identity",
+    "crates/freesync-ipc",
+    "crates/freesync-platform",
+    "crates/freesync-pairing",
+    "crates/freesync-protocol",
+    "crates/freesync-session",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license-file = "LICENSE"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+

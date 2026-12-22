@@ -1,0 +1,26 @@
+[package]
+name = "freesyncd"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+freesync-core = { path = "../../crates/freesync-core" }
+freesync-config = { path = "../../crates/freesync-config" }
+freesync-diagnostics = { path = "../../crates/freesync-diagnostics" }
+freesync-discovery = { path = "../../crates/freesync-discovery" }
+freesync-identity = { path = "../../crates/freesync-identity" }
+freesync-ipc = { path = "../../crates/freesync-ipc" }
+freesync-pairing = { path = "../../crates/freesync-pairing" }
+freesync-platform = { path = "../../crates/freesync-platform" }
+freesync-protocol = { path = "../../crates/freesync-protocol" }
+freesync-session = { path = "../../crates/freesync-session" }
+mdns-sd = "0.23"
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+

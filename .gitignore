@@ -1,0 +1,6 @@
+/target/
+/dist/
+/.idea/
+*.swp
+.DS_Store
+

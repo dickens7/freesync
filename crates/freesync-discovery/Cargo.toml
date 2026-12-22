@@ -1,0 +1,15 @@
+[package]
+name = "freesync-discovery"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+freesync-identity = { path = "../freesync-identity" }
+hex = "0.4"
+mdns-sd = "0.23"
+thiserror = "2"
+
