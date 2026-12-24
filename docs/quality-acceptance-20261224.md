@@ -4,7 +4,7 @@
 
 本轮补齐初次使用、连接恢复、主屏四向控制、统一剪贴板和传输控制，并对实际 macOS 安装包执行原生后台和界面验收。Windows 已通过 GitHub 同步源码，完成本轮构建、自动检查、打包和隔离后台崩溃恢复检查。本记录区分实现、自动检查和真实交互结果，验证包不代表正式发布。
 
-macOS 工作区 151 项测试通过，0 失败、0 忽略，本机验收已通过下文列出的项目。Windows 工作区 149 项测试通过，0 失败，1 项需要交互桌面的光标测试忽略，严格 Clippy、格式检查、桌面只读查询、release 构建与打包均通过。Windows 隔离后台六项检查连续两次通过，覆盖强制终止后恢复，正常退出与正常 endpoint 清理尚未验证。真实双机交互、锁屏、休眠和持续运行仍未验收，因此当前不能判定整个产品已经完成。
+macOS 工作区 152 项测试通过，0 失败、0 忽略，本机验收已通过下文列出的项目。Windows 工作区 150 项测试通过，0 失败，1 项需要交互桌面的光标测试忽略，严格 Clippy、格式检查、桌面只读查询、release 构建与打包均通过。Windows 隔离后台六项检查连续两次通过，覆盖强制终止后恢复，正常退出与正常 endpoint 清理尚未验证。真实双机交互、锁屏、休眠和持续运行仍未验收，因此当前不能判定整个产品已经完成。
 
 ## 实现与交互
 
@@ -37,7 +37,7 @@ macOS 工作区 151 项测试通过，0 失败、0 忽略，本机验收已通�
 
 ## 自动检查
 
-macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作区共有 149 项测试通过，0 失败、1 忽略。两端各有 10 个空 doctest 目标。Windows 唯一忽略项为 `cursor_helper_returns_position_on_interactive_desktop_without_injecting_input`，需要可访问的交互式输入桌面，仍须单独执行并通过。
+macOS 工作区共有 152 项测试通过，0 失败、0 忽略。Windows 工作区共有 150 项测试通过，0 失败、1 忽略。两端各有 10 个空 doctest 目标。Windows 唯一忽略项为 `cursor_helper_returns_position_on_interactive_desktop_without_injecting_input`，需要可访问的交互式输入桌面，仍须单独执行并通过。
 
 | 包 | macOS 通过数 | Windows 通过数 |
 | --- | --- | --- |
@@ -46,14 +46,14 @@ macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作
 | freesync-diagnostics | 1 | 1 |
 | freesync-discovery | 4 | 4 |
 | freesync-identity | 5 | 5 |
-| freesync-ipc | 10 | 8 |
+| freesync-ipc | 11 | 9 |
 | freesync-pairing | 6 | 6 |
 | freesync-platform | 15 | 15，另 1 忽略 |
 | freesync-protocol | 13 | 13 |
 | freesync-session | 10 | 10 |
 | freesync-ui | 15 | 15 |
 | freesyncd | 67 | 67 |
-| 合计 | 151 | 149，另 1 忽略 |
+| 合计 | 152 | 150，另 1 忽略 |
 
 以下检查均通过。
 
@@ -61,10 +61,20 @@ macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作
 - macOS 与 Windows 工作区格式检查和 Git diff 空白检查。
 - macOS 独立 daemon 的 67 项测试，确认不依赖 UI 合并的依赖特性。
 - macOS 与 Windows release 工作区构建和安装包生成。
-- macOS IPC 完整测试使用 64 个测试线程连续执行 10 轮，每轮 10 项通过。
+- 最初 macOS IPC 完整测试使用 64 个测试线程连续执行 10 轮，每轮 10 项通过。持续集成修复后再次执行 10 轮，每轮 11 项通过。
 - Windows 原生桌面只读查询，以及四组生产 C# helper 组合的 `Add-Type` 编译和安全只读探测。
 
 测试涵盖真实回环 TLS、取消后继续传输、无覆盖发布、布局保存失败、四向坐标映射、低速移动、滚轮兼容、会话竞争和暂停共享。它们不能替代真实目标应用粘贴、不同 DPI、系统桌面变化及物理键鼠验收。
+
+## 持续集成复查
+
+用户反馈 GitHub 失败邮件后，检查了提交 `33de1e4` 的实际 Actions 日志。Windows 检查成功，Ubuntu 在工作区编译时缺少 `fontconfig.pc`，macOS 在 `handshake_and_runtime_share_one_absolute_deadline` 测试失败。本机与 AMD 检查通过的结果不能替代云端 CI 结果。
+
+提交 `dddef23` 补齐 Linux GUI 的字体与 X11 开发依赖，安装后通过 pkg-config 明确检查。CI 使用与工作区相同的 Rust 1.100.1 和锁文件，继续保留三个平台的格式、工作区编译、严格 Clippy 与全部常规测试。同一分支有较新任务时取消尚在运行的旧任务。
+
+IPC 阶段测试改为真实完成 Hello 和 RuntimeInfo 后分别断言同一个绝对截止时间，成功 probe 仍须返回可用 client 并清除启动期限。新增确定性回归模拟握手后预算耗尽，要求清除期限和发起 RuntimeInfo 均被拒绝，并通过服务端 EOF 确认没有发出逾期请求。该回归在生产补强前真实失败，补强后通过。接受启动结果前增加一次期限复验，保持原有 12 秒总预算。
+
+修复后本机 152 项与 AMD 150 项通过，Windows 交互式光标测试仍明确忽略。云端每次提交的状态以 [GitHub Actions](https://github.com/dickens7/freesync/actions/workflows/check.yml) 对应提交的结果为准，真实双机交互仍按下文单独验收。
 
 ## 本轮复查发现并修复的问题
 
@@ -110,15 +120,20 @@ macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作
 
 | 证据 | 路径 |
 | --- | --- |
-| macOS 工作区 151 项测试 | `dist/final-workspace-tests.log` |
+| macOS 工作区 152 项测试 | `dist/final-workspace-tests.log` |
 | macOS 严格 Clippy | `dist/final-clippy.log` |
+| GitHub macOS 首次 CI 失败日志 | `dist/github-ci/macos-33de1e4.log` |
+| GitHub Ubuntu 首次 CI 失败日志 | `dist/github-ci/ubuntu-33de1e4.log` |
+| 启动预算新增回归修复前失败 | `dist/github-ci/deadline-regression-before.log` |
 | macOS 独立 daemon 测试 | `dist/final-daemon-tests.log` |
-| macOS IPC 并行 10 轮 | `dist/ipc-parallel-regression/summary.json` |
+| macOS 最初 IPC 并行 10 轮 | `dist/ipc-parallel-regression/summary.json` |
+| macOS 修复后 IPC 11 项并行 10 轮 | `dist/github-ci/ipc-fixed-repeat-summary.json` |
 | macOS 最终 GUI 自动启动、退出与恢复 | `dist/gui-final-20261224-v2/summary.json` |
 | macOS 最终原生后台生命周期 | `dist/lifecycle-release-20261224-final-v2/summary.json` |
-| Windows 工作区 149 项通过、1 项交互测试忽略 | `dist/windows-20261224/tests.log` |
+| Windows 工作区 150 项通过、1 项交互测试忽略 | `dist/windows-20261224/tests.log` |
 | Windows 首轮光标查询拒绝的原始失败记录 | `dist/windows-20261224/tests-initial-cursor-denied.log` |
-| Windows 桌面只读查询 | `dist/windows-20261224/desktop-queries.log` |
+| Windows 最初桌面只读查询 | `dist/windows-20261224/desktop-queries.log` |
+| Windows 后续桌面只读查询 | `dist/windows-20261224/desktop-queries-final.log` |
 | Windows 严格 Clippy | `dist/windows-20261224/clippy.log` |
 | Windows release 与打包 | `dist/windows-20261224/package.log` |
 | Windows 四组生产 C# helper 编译与只读探测 | `dist/windows-20261224/native-helpers.log` |
@@ -131,7 +146,7 @@ macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作
 
 | 项目 | 当前状态 | 通过条件 |
 | --- | --- | --- |
-| Windows 新版构建、helper 编译与验证包 | 已完成自动检查，1 项交互测试忽略 | 工作区 149 项通过，四组 helper 编译、严格 Clippy、release、打包和完整性校验通过 |
+| Windows 新版构建、helper 编译与验证包 | 已完成自动检查，1 项交互测试忽略 | 工作区 150 项通过，四组 helper 编译、严格 Clippy、release、打包和完整性校验通过 |
 | Windows 原生后台与崩溃恢复 | 六项连续两次通过，正常退出待验 | 单实例、认证 IPC、布局与暂停持久化、强制终止恢复已验证，正常退出与正常 endpoint 清理另行记录 |
 | Windows 光标与输入桌面 | 待交互桌面验收 | 单独运行被忽略的 cursor helper 测试，确认可用输入桌面与真实光标查询 |
 | 双向四向切换和混合 DPI | 待 Windows 联调 | 四边进出、慢速移动、边角、不同分辨率均正确 |
@@ -153,9 +168,9 @@ macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作
 
 ### 已完成的构建与只读检查
 
-源码通过项目现有 GitHub 仓库同步。AMD 使用 Rust 1.100.1，工作区回归与生产构建基于提交 `e3d7c97`，后续只新增检查脚本及更新文档。源码与产物均位于 `D:\Program Files\freesync\product-20261224\src` 独立目录，未修改原安装和用户配置。构建产物、身份密钥、信任库及日志未提交。
+源码通过项目现有 GitHub 仓库同步。AMD 使用 Rust 1.100.1，最初工作区回归与生产构建基于提交 `e3d7c97`，持续集成修复后已再次拉取 `dddef23`，工作区 150 项、严格 Clippy、release 构建与安装包校验均重新通过。源码与产物均位于 `D:\Program Files\freesync\product-20261224\src` 独立目录，未修改原安装和用户配置。构建产物、身份密钥、信任库及日志未提交。
 
-工作区测试、严格 Clippy、格式检查、diff 空白检查、桌面只读查询、release 构建与打包已完成。四组实际生产 C# 组合分别覆盖 input、clipboard、paste 与 handoff，均已通过 `Add-Type` 编译。安全探测返回 `screen=0,0,1008,623`、`context=0`、`paste-target=0` 和 `can-handoff=1`，另读取了剪贴板序号。探测没有注入输入或改写剪贴板，其中 `can-handoff` 只读取修饰键状态，不能据此确认交互桌面可用。桌面查询同时记录 `local console: false` 和 `foreground window: false`，也没有建立可用目标应用的证据。
+工作区测试、严格 Clippy、格式检查、diff 空白检查、桌面只读查询、release 构建与打包已完成。四组实际生产 C# 组合分别覆盖 input、clipboard、paste 与 handoff，均已通过 `Add-Type` 编译。安全探测返回 `screen=0,0,1008,623`、`context=0`、`paste-target=0` 和 `can-handoff=1`，另读取了剪贴板序号。探测没有注入输入或改写剪贴板，其中 `can-handoff` 只读取修饰键状态，不能据此确认交互桌面可用。最初桌面查询记录 `local console: false` 和 `foreground window: false`，后续只读查询为 `local console: false` 和 `foreground window: true`。这些结果不能替代目标应用的真实操作。
 
 首轮测试中的主屏 helper 同时查询了光标，`GetCursorPos` 返回错误 5，原始失败日志保留。随后将可安全自动执行的主屏 geometry 测试与需要交互桌面的 cursor 测试分开，生产代码未改变。最终 geometry 检查通过，cursor 测试明确忽略并留待交互桌面执行。错误 5 只确认当次光标查询被拒绝，不能单独用于断言设备已经锁屏。
 
