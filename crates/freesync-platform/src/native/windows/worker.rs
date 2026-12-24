@@ -182,6 +182,13 @@ mod tests {
         assert_eq!(fields.len(), 4);
         assert!(fields[2] > 0 && fields[3] > 0);
         assert_eq!((fields[0], fields[1]), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "requires an accessible interactive Windows input desktop"]
+    fn cursor_helper_returns_position_on_interactive_desktop_without_injecting_input() {
+        let source = concat!(include_str!("Input.cs"), "\n", include_str!("Desktop.cs"));
+        let slot = Mutex::new(None);
         let cursor = request_worker(&slot, source, "cursor", Duration::from_secs(2)).unwrap();
         let fields: Vec<i32> = cursor.split(',').map(|n| n.parse().unwrap()).collect();
         assert_eq!(fields.len(), 2);
