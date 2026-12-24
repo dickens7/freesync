@@ -88,6 +88,11 @@ freesyncd alongside its own executable.
 - scripts/package-windows.ps1 creates the Windows package.
 - scripts/acceptance-windows-macos.sh and its PowerShell equivalent record local
   automated checks.
+- scripts/check-daemon-lifecycle.py checks isolated daemon startup and graceful
+  SIGTERM shutdown on macOS. scripts/check-daemon-lifecycle-windows.ps1 checks
+  isolated Windows startup and recovery after a forced process termination.
+  The Windows check keeps sharing paused and leaves graceful shutdown for
+  separate acceptance. Both scripts use fresh private evidence directories.
 - [Development and acceptance gates](docs/development-plan.md) distinguishes
   implementation from current device verification.
 - [macOS permissions and input](docs/macos-input.md) describes native behavior.

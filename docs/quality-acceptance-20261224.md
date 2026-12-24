@@ -2,9 +2,9 @@
 
 ## 目标与结论
 
-本轮补齐初次使用、连接恢复、主屏四向控制、统一剪贴板和传输控制，并对实际 macOS 安装包执行原生后台和界面验收。本记录随源码提交，验证包不代表正式发布。
+本轮补齐初次使用、连接恢复、主屏四向控制、统一剪贴板和传输控制，并对实际 macOS 安装包执行原生后台和界面验收。Windows 已通过 GitHub 同步源码，完成本轮构建、自动检查、打包和隔离后台崩溃恢复检查。本记录区分实现、自动检查和真实交互结果，验证包不代表正式发布。
 
-macOS 工作区自动检查和本机验收已通过下文列出的项目。Windows 新版尚未构建，双机交互、锁屏、休眠和持续运行尚未验收，因此当前不能判定整个产品已经完成。
+macOS 工作区 151 项测试通过，0 失败、0 忽略，本机验收已通过下文列出的项目。Windows 工作区 149 项测试通过，0 失败，1 项需要交互桌面的光标测试忽略，严格 Clippy、格式检查、桌面只读查询、release 构建与打包均通过。Windows 隔离后台六项检查连续两次通过，覆盖强制终止后恢复，正常退出与正常 endpoint 清理尚未验证。真实双机交互、锁屏、休眠和持续运行仍未验收，因此当前不能判定整个产品已经完成。
 
 ## 实现与交互
 
@@ -37,31 +37,32 @@ macOS 工作区自动检查和本机验收已通过下文列出的项目。Windo
 
 ## 自动检查
 
-最终工作区共有 151 项测试通过，0 失败、0 忽略。另有 10 个空 doctest 目标。
+macOS 工作区共有 151 项测试通过，0 失败、0 忽略。Windows 工作区共有 149 项测试通过，0 失败、1 忽略。两端各有 10 个空 doctest 目标。Windows 唯一忽略项为 `cursor_helper_returns_position_on_interactive_desktop_without_injecting_input`，需要可访问的交互式输入桌面，仍须单独执行并通过。
 
-| 包 | 通过数 |
-| --- | --- |
-| freesync-config | 2 |
-| freesync-core | 3 |
-| freesync-diagnostics | 1 |
-| freesync-discovery | 4 |
-| freesync-identity | 5 |
-| freesync-ipc | 10 |
-| freesync-pairing | 6 |
-| freesync-platform | 15 |
-| freesync-protocol | 13 |
-| freesync-session | 10 |
-| freesync-ui | 15 |
-| freesyncd | 67 |
-| 合计 | 151 |
+| 包 | macOS 通过数 | Windows 通过数 |
+| --- | --- | --- |
+| freesync-config | 2 | 2 |
+| freesync-core | 3 | 3 |
+| freesync-diagnostics | 1 | 1 |
+| freesync-discovery | 4 | 4 |
+| freesync-identity | 5 | 5 |
+| freesync-ipc | 10 | 8 |
+| freesync-pairing | 6 | 6 |
+| freesync-platform | 15 | 15，另 1 忽略 |
+| freesync-protocol | 13 | 13 |
+| freesync-session | 10 | 10 |
+| freesync-ui | 15 | 15 |
+| freesyncd | 67 | 67 |
+| 合计 | 151 | 149，另 1 忽略 |
 
 以下检查均通过。
 
-- 工作区严格 Clippy，包含所有 targets，使用 `-D warnings`。
-- 工作区格式检查和 Git diff 空白检查。
-- 独立 daemon 的 67 项测试，确认不依赖 UI 合并的依赖特性。
-- macOS release 工作区构建和安装包生成。
-- IPC 完整测试使用 64 个测试线程连续执行 10 轮，每轮 10 项通过。
+- macOS 与 Windows 工作区严格 Clippy，包含所有 targets，使用 `-D warnings`。
+- macOS 与 Windows 工作区格式检查和 Git diff 空白检查。
+- macOS 独立 daemon 的 67 项测试，确认不依赖 UI 合并的依赖特性。
+- macOS 与 Windows release 工作区构建和安装包生成。
+- macOS IPC 完整测试使用 64 个测试线程连续执行 10 轮，每轮 10 项通过。
+- Windows 原生桌面只读查询，以及四组生产 C# helper 组合的 `Add-Type` 编译和安全只读探测。
 
 测试涵盖真实回环 TLS、取消后继续传输、无覆盖发布、布局保存失败、四向坐标映射、低速移动、滚轮兼容、会话竞争和暂停共享。它们不能替代真实目标应用粘贴、不同 DPI、系统桌面变化及物理键鼠验收。
 
@@ -71,6 +72,7 @@ macOS 工作区自动检查和本机验收已通过下文列出的项目。Windo
 2. 出站剪贴板取消若早于 Begin，接收端的 pending 请求无法解除。现在将 offer ID 和 transfer ID 的两条取消帧原子准入，再改变本地状态。新增真实 TLS 回归在修复前稳定失败，修复后通过，覆盖 Begin 前后取消、暂存清理和再次粘贴。
 3. Mac UI 的 GCD 后台线程屏蔽 TERM 和 INT，启动的 daemon 继承该 mask，导致正常退出信号失效。现在只在子进程 exec 前解除这两个信号的屏蔽，保留其他 mask。该最小 Unix 模块包含 SAFETY 说明及确定性回归，Windows 路径保持独立。
 4. 进程启动测试的 fork 会暂时继承 lease 文件描述符，使并行的锁测试偶发失败。仅在测试代码中让三项父测试共用 Mutex，持有至子进程回收。生产锁逻辑和立即重新加锁断言均保留，64 线程的 10 轮回归全部通过。
+5. 新增的 Windows 检查脚本在 PowerShell 5.1 会将异步连接的 `VoidTaskResult` 带入函数返回值。实际复现后显式消费该结果，并为原生 helper 退出后的日志收集设置总时间预算。修复后在 AMD 连续两次完成六项检查，失败的首轮证据保留。生产代码未受该脚本问题影响。
 
 ## macOS 原生与 GUI 验收
 
@@ -100,6 +102,7 @@ macOS 工作区自动检查和本机验收已通过下文列出的项目。Windo
 - `Info.plist` 校验、App 深度严格签名验证和包外可执行文件签名验证通过。
 - ZIP 的 CRC 和归档内容与 staging 逐文件比对通过，TAR.GZ 的产品内容同样一致。生成 TAR 时关闭 AppleDouble 元数据复制，避免多余的 `._` 文件。
 - 签名为本地 ad-hoc，未完成 Developer ID 签名或公证。此包用于本轮验证，不代表正式发布。
+- Windows 验证包的 13 个产品文件已在 ZIP 与 staging 之间逐文件校验 SHA256，README 的 5 个本地链接、LICENSE 和随包 docs 均已核对。该项确认归档内容与完整性，尚未覆盖 Windows GUI 或双机使用。
 
 ## 本地证据
 
@@ -107,18 +110,30 @@ macOS 工作区自动检查和本机验收已通过下文列出的项目。Windo
 
 | 证据 | 路径 |
 | --- | --- |
-| 工作区 151 项测试 | `dist/final-workspace-tests.log` |
-| 严格 Clippy | `dist/final-clippy.log` |
-| 独立 daemon 测试 | `dist/final-daemon-tests.log` |
-| IPC 并行 10 轮 | `dist/ipc-parallel-regression/summary.json` |
-| 最终 GUI 自动启动、退出与恢复 | `dist/gui-final-20261224-v2/summary.json` |
-| 最终原生后台生命周期 | `dist/lifecycle-release-20261224-final-v2/summary.json` |
+| macOS 工作区 151 项测试 | `dist/final-workspace-tests.log` |
+| macOS 严格 Clippy | `dist/final-clippy.log` |
+| macOS 独立 daemon 测试 | `dist/final-daemon-tests.log` |
+| macOS IPC 并行 10 轮 | `dist/ipc-parallel-regression/summary.json` |
+| macOS 最终 GUI 自动启动、退出与恢复 | `dist/gui-final-20261224-v2/summary.json` |
+| macOS 最终原生后台生命周期 | `dist/lifecycle-release-20261224-final-v2/summary.json` |
+| Windows 工作区 149 项通过、1 项交互测试忽略 | `dist/windows-20261224/tests.log` |
+| Windows 首轮光标查询拒绝的原始失败记录 | `dist/windows-20261224/tests-initial-cursor-denied.log` |
+| Windows 桌面只读查询 | `dist/windows-20261224/desktop-queries.log` |
+| Windows 严格 Clippy | `dist/windows-20261224/clippy.log` |
+| Windows release 与打包 | `dist/windows-20261224/package.log` |
+| Windows 四组生产 C# helper 编译与只读探测 | `dist/windows-20261224/native-helpers.log` |
+| Windows ZIP 产品文件、文档与完整性校验 | `dist/windows-20261224/package-verification.json` |
+| Windows 隔离后台与强制终止恢复 | `dist/windows-20261224/lifecycle-summary.json` |
+| Windows 生命周期重复运行与相对路径检查 | `dist/windows-20261224/lifecycle-repeat-summary.json` |
+| Windows 检查脚本首轮失败 | `dist/windows-20261224/lifecycle-initial-failure.json` |
 
-## 必须继续验收的项目
+## 验收状态与必须继续的项目
 
 | 项目 | 当前状态 | 通过条件 |
 | --- | --- | --- |
-| Windows 新版构建与原生 helper | 待从 GitHub 同步后构建 | 工作区测试、C# helper 测试、严格 Clippy、release 和打包通过 |
+| Windows 新版构建、helper 编译与验证包 | 已完成自动检查，1 项交互测试忽略 | 工作区 149 项通过，四组 helper 编译、严格 Clippy、release、打包和完整性校验通过 |
+| Windows 原生后台与崩溃恢复 | 六项连续两次通过，正常退出待验 | 单实例、认证 IPC、布局与暂停持久化、强制终止恢复已验证，正常退出与正常 endpoint 清理另行记录 |
+| Windows 光标与输入桌面 | 待交互桌面验收 | 单独运行被忽略的 cursor helper 测试，确认可用输入桌面与真实光标查询 |
 | 双向四向切换和混合 DPI | 待 Windows 联调 | 四边进出、慢速移动、边角、不同分辨率均正确 |
 | 双向滚轮与紧急收回 | 待 Windows 联调 | 自然滚动、水平滚动、触控板和组合键释放均正确 |
 | 新版统一剪贴板与取消 | 待 Windows 联调 | 文本、图片、多文件、取消、再次粘贴、断线不覆盖本机新内容 |
@@ -136,8 +151,31 @@ macOS 工作区自动检查和本机验收已通过下文列出的项目。Windo
 
 ## Windows 联调安排
 
-Windows 验证设备使用 Rust 1.100.1，已准备独立验证目录。两次静态复核未发现可确认的 C# helper、DPI、滚动、紧急收回或跨平台配置阻断，但无法替代新版 Windows 实际编译。
+### 已完成的构建与只读检查
 
-源码通过项目现有 GitHub 仓库同步，Windows 验证目录拉取同一提交后执行编译、测试、打包和联调。同步时保留现有安装与用户配置，不提交构建产物、身份密钥、信任库或日志。
+源码通过项目现有 GitHub 仓库同步。AMD 使用 Rust 1.100.1，工作区回归与生产构建基于提交 `e3d7c97`，后续只新增检查脚本及更新文档。源码与产物均位于 `D:\Program Files\freesync\product-20261224\src` 独立目录，未修改原安装和用户配置。构建产物、身份密钥、信任库及日志未提交。
+
+工作区测试、严格 Clippy、格式检查、diff 空白检查、桌面只读查询、release 构建与打包已完成。四组实际生产 C# 组合分别覆盖 input、clipboard、paste 与 handoff，均已通过 `Add-Type` 编译。安全探测返回 `screen=0,0,1008,623`、`context=0`、`paste-target=0` 和 `can-handoff=1`，另读取了剪贴板序号。探测没有注入输入或改写剪贴板，其中 `can-handoff` 只读取修饰键状态，不能据此确认交互桌面可用。桌面查询同时记录 `local console: false` 和 `foreground window: false`，也没有建立可用目标应用的证据。
+
+首轮测试中的主屏 helper 同时查询了光标，`GetCursorPos` 返回错误 5，原始失败日志保留。随后将可安全自动执行的主屏 geometry 测试与需要交互桌面的 cursor 测试分开，生产代码未改变。最终 geometry 检查通过，cursor 测试明确忽略并留待交互桌面执行。错误 5 只确认当次光标查询被拒绝，不能单独用于断言设备已经锁屏。
+
+Windows ZIP 的 13 个产品文件已逐文件核对 SHA256，并确认 README 的 5 个本地链接、LICENSE 和随包文档。归档 SHA256 与核验时的源码提交记录在 `dist/windows-20261224/package-verification.json`。
+
+### 已完成的隔离后台检查
+
+使用 `scripts/check-daemon-lifecycle-windows.ps1`，检查脚本版本为 `b5a4028`。Windows PowerShell 实际语法解析通过，在两个全新的隔离目录连续执行，每次六项通过，日志收集完整，清理失败为零。第二次同时验证了从 PowerShell 当前路径解析相对证据目录。
+
+1. 认证 IPC 报告实际监听端口、隔离日志目录、暂停共享和空会话。
+2. 重复启动被拒绝，既有 endpoint 不变，首个后台继续响应。
+3. 有效主屏布局保存，无效更新同时保留内存状态和磁盘文件。
+4. 暂停状态持久化，手工连接明确返回暂停错误。
+5. 强制结束本次创建的后台后 IPC 关闭，并留下待恢复的陈旧 endpoint。
+6. 重启恢复同一身份、布局和暂停状态，替换陈旧 endpoint token。
+
+全程保持 `sharing_paused=true`，不请求剪贴板内容、不配对、不注入输入，仅终止脚本创建并持有的进程。此项验证 `Process.Kill` 后的崩溃恢复，不能作为 Windows 正常退出或正常 endpoint 清理通过的依据。
+
+### 仍需真实环境验收
+
+helper 编译、只读探测、打包和隔离后台检查均未覆盖 Windows GUI、真实键鼠或双机验收。仍须验证被忽略的 cursor 测试、双向四向切换、混合 DPI、滚轮、紧急收回、目标应用粘贴、取消后再次粘贴，以及正常退出、锁屏、休眠与持续运行。
 
 需要活动桌面的真实键鼠手感与目标应用粘贴由用户配合。Windows 处于 RDP 时会主动避让本机边缘接管与粘贴拦截，控制台与 RDP 验收分别记录。

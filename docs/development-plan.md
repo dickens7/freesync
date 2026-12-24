@@ -80,7 +80,15 @@ cargo build --locked --release --workspace
 python3 scripts/check-daemon-lifecycle.py --daemon target/debug/freesyncd --evidence dist/lifecycle-check
 ```
 
-生命周期脚本验证原生后台启动、单实例保护、端口信息、暂停状态、布局持久化和正常退出。当前正常退出断言使用 POSIX SIGTERM，应在 macOS 运行。Windows 使用工作区测试及其原生 helper 测试，并单独进行交互式桌面验收。
+Python 生命周期脚本验证原生后台启动、单实例保护、端口信息、暂停状态、布局持久化和正常退出。正常退出断言使用 POSIX SIGTERM，应在 macOS 运行。
+
+Windows 使用以下独立脚本验证认证 IPC、单实例保护、端口信息、布局持久化和强制终止后的恢复。它始终保持暂停共享，只终止自己创建的进程，不读取剪贴板内容、不配对设备、不注入输入，也不修改原安装或用户配置。原生后台仍会正常广播局域网发现。该检查不覆盖 Windows 正常退出和 endpoint 正常清理。
+
+```powershell
+.\scripts\check-daemon-lifecycle-windows.ps1 -Daemon .\target\release\freesyncd.exe -Evidence .\dist\lifecycle-windows-check
+```
+
+每次使用新的证据目录，已有目录会被拒绝。目录内含测试身份和本地 IPC token，应保留在本机，不随产品包或源码提交。
 
 Windows 主屏几何与 C# helper 编译检查可在远程管理会话运行。光标位置查询需要可访问的交互输入桌面，锁屏或非交互会话可能返回 Win32 错误 5。该检查单独标记为 ignored，必须在目标交互桌面显式运行，失败时保留原始错误，不能据普通回归通过将其视为通过。
 
