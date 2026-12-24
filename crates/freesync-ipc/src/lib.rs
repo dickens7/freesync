@@ -3,11 +3,15 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub mod service;
 
 pub use freesync_protocol::{
-    ClipboardData, ClipboardOfferInfo, ClipboardOfferKind, DiscoveredDevice, FileOfferInfo,
-    LayoutDevice, PROTOCOL_VERSION, PendingPairing, Request, Response, ScreenLayout, SessionInfo,
+    ClipboardData, ClipboardFilePreview, ClipboardOfferInfo, ClipboardOfferKind, DiscoveredDevice,
+    FeatureStatus, FileOfferInfo, LayoutDevice, PROTOCOL_VERSION, PendingPairing, Request,
+    Response, RuntimeInfo, ScreenLayout, SessionInfo, TransferDirection, TransferInfo,
+    TransferState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -105,25 +109,52 @@ pub fn remove_endpoint() {
     let _ = fs::remove_file(endpoint_path());
 }
 
+fn remaining_timeout(deadline: Option<Instant>, maximum: Duration) -> io::Result<Duration> {
+    let remaining = deadline.map_or(maximum, |at| {
+        at.saturating_duration_since(Instant::now()).min(maximum)
+    });
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC startup deadline expired",
+        ));
+    }
+    Ok(remaining)
+}
+
 pub struct IpcClient {
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
     broken: bool,
+    deadline: Option<Instant>,
 }
 
 impl IpcClient {
     pub fn connect(client_name: &str) -> io::Result<Self> {
-        let endpoint = read_endpoint()?;
+        Self::connect_endpoint(&read_endpoint()?, client_name, None)
+    }
+
+    pub(crate) fn connect_endpoint(
+        endpoint: &Endpoint,
+        client_name: &str,
+        deadline: Option<Instant>,
+    ) -> io::Result<Self> {
+        if !endpoint.address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing non-loopback IPC endpoint",
+            ));
+        }
         if endpoint.protocol_version != PROTOCOL_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported IPC protocol version",
             ));
         }
-
-        let stream = TcpStream::connect_timeout(&endpoint.address, Duration::from_secs(2))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let timeout = remaining_timeout(deadline, Duration::from_secs(2))?;
+        let stream = TcpStream::connect_timeout(&endpoint.address, timeout)?;
+        stream.set_read_timeout(Some(remaining_timeout(deadline, Duration::from_secs(5))?))?;
+        stream.set_write_timeout(Some(remaining_timeout(deadline, Duration::from_secs(5))?))?;
 
         let reader = BufReader::new(stream.try_clone()?);
         let writer = BufWriter::new(stream);
@@ -131,10 +162,11 @@ impl IpcClient {
             reader,
             writer,
             broken: false,
+            deadline,
         };
 
         let response = client.request(Request::Hello {
-            token: endpoint.token,
+            token: endpoint.token.clone(),
             client: client_name.to_owned(),
         })?;
 
@@ -150,9 +182,119 @@ impl IpcClient {
         }
     }
 
+    pub(crate) fn clear_deadline(&mut self) -> io::Result<()> {
+        self.deadline = None;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))?;
+        self.writer
+            .get_ref()
+            .set_write_timeout(Some(Duration::from_secs(5)))
+    }
+
+    fn update_io_timeout(&self) -> io::Result<()> {
+        let timeout = remaining_timeout(self.deadline, Duration::from_secs(5))?;
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        self.writer.get_ref().set_write_timeout(Some(timeout))
+    }
+
+    fn send_until_deadline(&mut self, request: &Request) -> io::Result<()> {
+        // Startup probes use small requests. Keep the absolute budget across
+        // partial socket writes, as well as across the Hello and runtime probes.
+        debug_assert!(self.writer.buffer().is_empty());
+        let mut bytes = serde_json::to_vec(request).map_err(io::Error::other)?;
+        bytes.push(b'\n');
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            self.update_io_timeout()?;
+            let written = self.writer.get_mut().write(remaining)?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "IPC request write stopped",
+                ));
+            }
+            remaining = &remaining[written..];
+        }
+        Ok(())
+    }
+
+    fn read_until_deadline(&mut self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        loop {
+            // A peer trickling bytes must not reset the total startup budget.
+            self.update_io_timeout()?;
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                return Ok(bytes);
+            }
+            let available = &available[..available.len().min(MAX_IPC_LINE_BYTES + 1 - bytes.len())];
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let count = newline.map_or(available.len(), |index| index + 1);
+            bytes.extend_from_slice(&available[..count]);
+            self.reader.consume(count);
+            if newline.is_some() || bytes.len() > MAX_IPC_LINE_BYTES {
+                return Ok(bytes);
+            }
+        }
+    }
+
     pub fn get_status(&mut self) -> io::Result<String> {
         let (state, _, _) = self.get_status_info()?;
         Ok(state)
+    }
+
+    pub fn get_runtime_info(&mut self) -> io::Result<RuntimeInfo> {
+        match self.request(Request::GetRuntimeInfo)? {
+            Response::RuntimeInfo { info } => Ok(info),
+            Response::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected IPC runtime information response",
+            )),
+        }
+    }
+
+    pub fn set_sharing_paused(&mut self, paused: bool) -> io::Result<()> {
+        match self.request(Request::SetSharingPaused { paused })? {
+            Response::SharingUpdated => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected sharing response",
+            )),
+        }
+    }
+
+    pub fn list_transfers(&mut self) -> io::Result<Vec<TransferInfo>> {
+        match self.request(Request::ListTransfers)? {
+            Response::Transfers { transfers } => Ok(transfers),
+            Response::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected IPC transfers response",
+            )),
+        }
+    }
+
+    pub fn cancel_transfer(
+        &mut self,
+        session_id: &str,
+        transfer_id: &str,
+        direction: TransferDirection,
+    ) -> io::Result<()> {
+        match self.request(Request::CancelTransfer {
+            session_id: session_id.into(),
+            transfer_id: transfer_id.into(),
+            direction,
+        })? {
+            Response::TransferCancelled => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected IPC transfer cancellation response",
+            )),
+        }
     }
 
     pub fn get_status_info(&mut self) -> io::Result<(String, String, String)> {
@@ -419,14 +561,19 @@ impl IpcClient {
             ));
         }
         let result = (|| -> io::Result<Response> {
-            serde_json::to_writer(&mut self.writer, &request).map_err(io::Error::other)?;
-            self.writer.write_all(b"\n")?;
-            self.writer.flush()?;
-
-            let mut bytes = Vec::new();
-            (&mut self.reader)
-                .take((MAX_IPC_LINE_BYTES + 1) as u64)
-                .read_until(b'\n', &mut bytes)?;
+            let bytes = if self.deadline.is_some() {
+                self.send_until_deadline(&request)?;
+                self.read_until_deadline()?
+            } else {
+                serde_json::to_writer(&mut self.writer, &request).map_err(io::Error::other)?;
+                self.writer.write_all(b"\n")?;
+                self.writer.flush()?;
+                let mut bytes = Vec::new();
+                (&mut self.reader)
+                    .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut bytes)?;
+                bytes
+            };
             if bytes.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

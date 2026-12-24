@@ -1,15 +1,17 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use freesync_ipc::{
-    ClipboardData, ClipboardOfferInfo, ClipboardOfferKind, DiscoveredDevice, FileOfferInfo,
-    IpcClient, LayoutDevice, PendingPairing, ScreenLayout, SessionInfo,
+    ClipboardData, ClipboardOfferInfo, ClipboardOfferKind, DiscoveredDevice, IpcClient,
+    LayoutDevice, PendingPairing, RuntimeInfo, ScreenLayout, SessionInfo, TransferDirection,
+    TransferInfo, TransferState,
 };
 use gpui_kit::{
-    AppContext, Context, Entity, Hsla, IntoElement, ParentElement, Render, Styled, TaskExt, Window,
-    WindowOptions, application,
+    App, AppContext, Bounds, Context, Entity, Hsla, IntoElement, KeyBinding, Menu, MenuItem,
+    ParentElement, Render, Styled, TaskExt, Window, WindowBounds, WindowOptions, actions,
+    application,
     base::StyledExt,
     component::{
-        ActiveTheme, Icon, IconName, Sizable, Theme, ThemeMode,
+        ActiveTheme, Disableable, Icon, IconName, Sizable, Theme, ThemeMode,
         alert::Alert,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
@@ -21,13 +23,118 @@ use gpui_kit::{
         tag::Tag,
     },
     div,
-    gpui::{ObjectFit, StyledImage, img},
-    prelude::FluentBuilder as _,
-    px, size,
+    gpui::{InteractiveElement as _, ObjectFit, StyledImage, img},
+    point, px, size,
+};
+
+#[path = "view_model.rs"]
+mod view_model;
+use view_model::{
+    Page, Side, active_transfer, daemon_connection_error, device_state, format_bytes,
+    initial_window_size, local_clipboard_summary, offer_summary, placed_layout,
+    release_control_shortcut, selected_session,
 };
 
 const DEFAULT_PAIRING_PORT: u16 = 24800;
 const DEFAULT_SESSION_PORT: u16 = 24801;
+
+actions!(
+    freesync,
+    [
+        Quit,
+        CloseWindow,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullscreen
+    ]
+);
+
+fn update_active_window(cx: &mut App, action: impl FnOnce(&mut Window) + 'static) {
+    if let Some(window) = cx.active_window() {
+        // Global actions run while the event's window is already being updated.
+        // Defer the window update until that borrow has been returned to GPUI.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| action(window));
+        });
+    }
+}
+
+fn install_window_actions(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &CloseWindow, cx| {
+        update_active_window(cx, |window| window.remove_window());
+    });
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        update_active_window(cx, |window| window.minimize_window());
+    });
+    cx.on_action(|_: &ZoomWindow, cx| {
+        update_active_window(cx, |window| window.zoom_window());
+    });
+    cx.on_action(|_: &ToggleFullscreen, cx| {
+        update_active_window(cx, |window| window.toggle_fullscreen());
+    });
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("alt-f4", CloseWindow, None),
+        KeyBinding::new("f11", ToggleFullscreen, None),
+    ]);
+    cx.set_menus([
+        Menu::new("FreeSync").items([MenuItem::action("退出 FreeSync", Quit)]),
+        Menu::new("窗口").items([
+            MenuItem::action("关闭窗口", CloseWindow),
+            MenuItem::action("最小化", MinimizeWindow),
+            MenuItem::action("缩放", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("切换全屏", ToggleFullscreen),
+        ]),
+    ]);
+    // The daemon owns sharing independently. Closing the last UI window only
+    // exits this process, so a later launch can reconnect to the same service.
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+fn initial_window_options(cx: &App) -> WindowOptions {
+    let display = cx.active_display().or_else(|| cx.primary_display());
+    let mut options = WindowOptions {
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("FreeSync".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(760.)), cx)),
+        window_min_size: Some(size(px(980.), px(680.))),
+        ..WindowOptions::default()
+    };
+    if let Some(display) = display {
+        let visible = display.visible_bounds();
+        let (width, height) =
+            initial_window_size(visible.size.width.as_f32(), visible.size.height.as_f32());
+        let window_size = size(px(width), px(height));
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+            point(
+                visible.origin.x + (visible.size.width - window_size.width) / 2.,
+                visible.origin.y + (visible.size.height - window_size.height) / 2.,
+            ),
+            window_size,
+        )));
+        options.window_min_size = Some(size(px(980_f32.min(width)), px(680_f32.min(height))));
+        options.display_id = Some(display.id());
+    }
+    options
+}
 
 fn freesync_logo_path() -> PathBuf {
     if let Ok(executable) = std::env::current_exe()
@@ -46,39 +153,21 @@ fn freesync_logo_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/freesync-icon-concept.png")
 }
 
-fn format_bytes(size: u64) -> String {
-    if size >= 1024 * 1024 * 1024 {
-        format!("{:.2} GiB", size as f64 / (1024. * 1024. * 1024.))
-    } else if size >= 1024 * 1024 {
-        format!("{:.2} MiB", size as f64 / (1024. * 1024.))
-    } else if size >= 1024 {
-        format!("{:.1} KiB", size as f64 / 1024.)
-    } else {
-        format!("{} B", size)
-    }
-}
-
 pub fn run() {
     let snapshot = UiSnapshot::placeholder();
-    let window_options = WindowOptions {
-        titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some("FreeSync".into()),
-            ..Default::default()
-        }),
-        window_min_size: Some(size(px(980.), px(680.))),
-        ..WindowOptions::default()
-    };
 
     application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            install_window_actions(cx);
+            let window_options = initial_window_options(cx);
 
             gpui_kit::open_window(window_options, cx, |window, cx| {
                 let view = cx.new(|cx| FreeSyncWindow::new(snapshot, window, cx));
                 view.update(cx, |view, cx| {
-                    view.refresh_async(cx, None);
+                    view.refresh_snapshot(cx, None, true);
                     FreeSyncWindow::watch_daemon(cx);
                 });
                 view
@@ -98,7 +187,8 @@ struct UiSnapshot {
     clipboard: Option<ClipboardData>,
     clipboard_offers: Vec<ClipboardOfferInfo>,
     transfer_directory: String,
-    file_offers: Vec<FileOfferInfo>,
+    runtime: Option<RuntimeInfo>,
+    transfers: Vec<TransferInfo>,
     layout: ScreenLayout,
     error: Option<String>,
 }
@@ -145,14 +235,20 @@ impl UiSnapshot {
             clipboard: None,
             clipboard_offers: Vec::new(),
             transfer_directory: "正在读取…".to_owned(),
-            file_offers: Vec::new(),
+            runtime: None,
+            transfers: Vec::new(),
             layout: ScreenLayout::default(),
             error: None,
         }
     }
 
-    fn load() -> Self {
-        match IpcClient::connect("freesync-ui") {
+    fn load(start_daemon: bool) -> Self {
+        let connection = if start_daemon {
+            freesync_ipc::service::connect_or_start("freesync-ui")
+        } else {
+            IpcClient::connect("freesync-ui")
+        };
+        match connection {
             Ok(mut client) => {
                 let mut errors = Vec::new();
                 let (daemon_online, daemon_status, device_name, device_id) =
@@ -222,8 +318,15 @@ impl UiSnapshot {
                         ScreenLayout::default()
                     }
                 };
-                let file_offers = match client.list_file_offers() {
-                    Ok(offers) => offers,
+                let runtime = match client.get_runtime_info() {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        None
+                    }
+                };
+                let transfers = match client.list_transfers() {
+                    Ok(transfers) => transfers,
                     Err(error) => {
                         errors.push(error.to_string());
                         Vec::new()
@@ -240,14 +343,19 @@ impl UiSnapshot {
                     clipboard,
                     clipboard_offers,
                     transfer_directory,
-                    file_offers,
+                    runtime,
+                    transfers,
                     layout,
                     error: (!errors.is_empty()).then(|| errors.join(" · ")),
                 }
             }
             Err(error) => Self {
                 daemon_online: false,
-                daemon_status: format!("后台服务不可用 · {error}"),
+                daemon_status: if start_daemon {
+                    "后台服务启动失败".to_owned()
+                } else {
+                    "后台服务离线".to_owned()
+                },
                 device_name: "本机".to_owned(),
                 device_id: "local".to_owned(),
                 devices: Vec::new(),
@@ -256,9 +364,10 @@ impl UiSnapshot {
                 clipboard: None,
                 clipboard_offers: Vec::new(),
                 transfer_directory: "不可用".to_owned(),
-                file_offers: Vec::new(),
+                runtime: None,
+                transfers: Vec::new(),
                 layout: ScreenLayout::default(),
-                error: Some(error.to_string()),
+                error: daemon_connection_error(&error, start_daemon),
             },
         }
     }
@@ -276,13 +385,18 @@ struct FreeSyncWindow {
     clipboard: Option<ClipboardData>,
     clipboard_offers: Vec<ClipboardOfferInfo>,
     transfer_directory: String,
-    file_offers: Vec<FileOfferInfo>,
+    runtime: Option<RuntimeInfo>,
+    transfers: Vec<TransferInfo>,
     layout: ScreenLayout,
     notice: String,
+    notice_error: bool,
     error: Option<String>,
+    watch_error: Option<String>,
     loading: bool,
     confirm_revoke: Option<String>,
-    active_nav: String,
+    active_nav: Page,
+    selected_session_id: Option<String>,
+    show_advanced_sender: bool,
     manual_ip: Entity<InputState>,
     manual_pairing_port: Entity<InputState>,
     manual_session_port: Entity<InputState>,
@@ -317,13 +431,18 @@ impl FreeSyncWindow {
             clipboard: snapshot.clipboard,
             clipboard_offers: snapshot.clipboard_offers,
             transfer_directory: snapshot.transfer_directory,
-            file_offers: snapshot.file_offers,
+            runtime: snapshot.runtime,
+            transfers: snapshot.transfers,
             layout: snapshot.layout,
-            notice: "准备就绪".to_owned(),
+            notice: String::new(),
+            notice_error: false,
             error: snapshot.error,
+            watch_error: None,
             loading: false,
             confirm_revoke: None,
-            active_nav: "屏幕布局".to_owned(),
+            active_nav: Page::Overview,
+            selected_session_id: None,
+            show_advanced_sender: false,
             manual_ip,
             manual_pairing_port,
             manual_session_port,
@@ -382,9 +501,14 @@ impl FreeSyncWindow {
         self.clipboard = snapshot.clipboard;
         self.clipboard_offers = snapshot.clipboard_offers;
         self.transfer_directory = snapshot.transfer_directory;
-        self.file_offers = snapshot.file_offers;
+        self.runtime = snapshot.runtime;
+        self.transfers = snapshot.transfers;
+        if selected_session(&self.sessions, self.selected_session_id.as_deref()).is_none() {
+            self.selected_session_id = None;
+        }
         self.layout = snapshot.layout;
         self.error = snapshot.error;
+        self.watch_error = None;
         self.loading = false;
     }
 
@@ -404,21 +528,27 @@ impl FreeSyncWindow {
                             Some(connected) => connected,
                             None => IpcClient::connect("freesync-ui-watch")?,
                         };
-                        let data = (
-                            ipc.list_pending_pairings()?,
-                            ipc.list_sessions()?,
-                            ipc.list_clipboard_offers()?,
-                            ipc.list_file_offers()?,
-                            ipc.list_devices()?,
-                            ipc.get_layout()?,
-                        );
+                        // Status proves liveness. Optional metadata from a legacy or
+                        // partially failing daemon must not trigger full refreshes.
+                        ipc.get_status_info()?;
+                        let data = (|| {
+                            Ok::<_, std::io::Error>((
+                                ipc.list_pending_pairings()?,
+                                ipc.list_sessions()?,
+                                ipc.list_clipboard_offers()?,
+                                ipc.list_transfers()?,
+                                ipc.get_runtime_info()?,
+                                ipc.list_devices()?,
+                                ipc.get_layout()?,
+                            ))
+                        })();
                         Ok::<_, std::io::Error>((ipc, data))
                     })
                     .await;
                 let updates = match result {
                     Ok((ipc, data)) => {
-                        client = Some(ipc);
-                        Some(data)
+                        client = data.as_ref().ok().map(|_| ipc);
+                        Some(data.map_err(|error| error.to_string()))
                     }
                     Err(_) => {
                         client = None;
@@ -434,21 +564,39 @@ impl FreeSyncWindow {
                             view.refresh_async(cx, None);
                             return;
                         }
-                        let Some((pending, sessions, offers, files, devices, layout)) = updates
-                        else {
-                            return;
+                        let Some(data) = updates else { return; };
+                        let (pending, sessions, offers, transfers, runtime, devices, layout) = match data {
+                            Ok(data) => {
+                                if view.watch_error.take().is_some() { cx.notify(); }
+                                data
+                            }
+                            Err(error) => {
+                                let message = format!("后台服务在线，但部分状态不可用。若刚完成升级，请退出旧版后台后重新启动。{error}");
+                                if view.watch_error.as_ref() != Some(&message) {
+                                    view.watch_error = Some(message);
+                                    cx.notify();
+                                }
+                                return;
+                            }
                         };
                         if view.pending_pairings != pending
                             || view.sessions != sessions
                             || view.clipboard_offers != offers
-                            || view.file_offers != files
+                            || view.transfers != transfers
+                            || view.runtime.as_ref() != Some(&runtime)
                             || view.devices != devices
                             || view.layout != layout
                         {
                             view.pending_pairings = pending;
                             view.sessions = sessions;
                             view.clipboard_offers = offers;
-                            view.file_offers = files;
+                            view.transfers = transfers;
+                            view.runtime = Some(runtime);
+                            if selected_session(&view.sessions, view.selected_session_id.as_deref())
+                                .is_none()
+                            {
+                                view.selected_session_id = None;
+                            }
                             view.devices = devices;
                             view.layout = layout;
                             cx.notify();
@@ -464,18 +612,28 @@ impl FreeSyncWindow {
     }
 
     fn refresh_async(&mut self, cx: &mut Context<Self>, success_notice: Option<String>) {
+        self.refresh_snapshot(cx, success_notice, false);
+    }
+
+    fn refresh_snapshot(
+        &mut self,
+        cx: &mut Context<Self>,
+        success_notice: Option<String>,
+        start_daemon: bool,
+    ) {
         if self.loading {
             return;
         }
         self.confirm_revoke = None;
         self.loading = true;
-        let task = cx.background_spawn(async { UiSnapshot::load() });
+        let task = cx.background_spawn(async move { UiSnapshot::load(start_daemon) });
         cx.spawn(async move |this, cx| {
             let snapshot = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.apply_snapshot(snapshot);
                 if let Some(notice) = success_notice {
                     view.notice = notice;
+                    view.notice_error = false;
                 }
                 cx.notify();
             });
@@ -492,16 +650,19 @@ impl FreeSyncWindow {
     ) {
         let address = address.trim().to_owned();
         if address.is_empty() {
+            self.notice_error = true;
             self.notice = "请输入目标设备 IP".to_owned();
             return;
         }
         if address.parse::<IpAddr>().is_err() {
+            self.notice_error = true;
             self.notice = "IP 地址格式不正确".to_owned();
             return;
         }
         let pairing_port = match pairing_port.trim().parse::<u16>() {
             Ok(port) if port > 0 => port,
             _ => {
+                self.notice_error = true;
                 self.notice = "配对端口格式不正确".to_owned();
                 return;
             }
@@ -509,6 +670,7 @@ impl FreeSyncWindow {
         let session_port = match session_port.trim().parse::<u16>() {
             Ok(port) if port > 0 => port,
             _ => {
+                self.notice_error = true;
                 self.notice = "会话端口格式不正确".to_owned();
                 return;
             }
@@ -518,6 +680,7 @@ impl FreeSyncWindow {
         }
         self.confirm_revoke = None;
         self.loading = true;
+        self.notice_error = false;
         self.error = None;
         self.notice = format!("正在连接 {address}…");
         let task = cx.background_spawn(async move {
@@ -529,8 +692,12 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
-                    Ok(device) => format!("已添加 {}，请核对设备指纹后配对", device.device_name),
+                    Ok(device) => format!(
+                        "已添加 {}，请发起配对并在两端核对比较码",
+                        device.device_name
+                    ),
                     Err(error) => format!("添加设备失败 · {error}"),
                 };
                 view.refresh_async(cx, None);
@@ -546,6 +713,7 @@ impl FreeSyncWindow {
         }
         self.confirm_revoke = None;
         self.loading = true;
+        self.notice_error = false;
         self.error = None;
         self.notice = "正在发起配对…".to_owned();
         let task = cx.background_spawn(async move {
@@ -556,10 +724,9 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
-                    Ok(()) => {
-                        "配对请求已发起，请先在下方“待确认配对”确认比较码，再在对端批准".to_owned()
-                    }
+                    Ok(()) => "配对请求已发起。请在两台设备核对比较码，并分别批准".to_owned(),
                     Err(error) => format!("发起配对失败 · {error}"),
                 };
                 view.refresh_async(cx, None);
@@ -575,6 +742,7 @@ impl FreeSyncWindow {
         }
         self.confirm_revoke = None;
         self.loading = true;
+        self.notice_error = false;
         self.error = None;
         self.notice = "正在建立认证会话…".to_owned();
         let task = cx.background_spawn(async move {
@@ -585,6 +753,7 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) => "已发起会话连接，正在等待对端响应".to_owned(),
                     Err(error) => format!("建立会话失败 · {error}"),
@@ -602,6 +771,7 @@ impl FreeSyncWindow {
         }
         self.confirm_revoke = None;
         self.loading = true;
+        self.notice_error = false;
         self.error = None;
         self.notice = if accepted {
             "正在批准配对…".to_owned()
@@ -616,6 +786,7 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) if accepted => "已批准配对请求".to_owned(),
                     Ok(()) => "已拒绝配对请求".to_owned(),
@@ -633,6 +804,7 @@ impl FreeSyncWindow {
             return;
         }
         self.loading = true;
+        self.notice_error = false;
         self.error = None;
         self.notice = "正在撤销设备信任…".to_owned();
         let task = cx.background_spawn(async move {
@@ -643,6 +815,7 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) => "已撤销设备信任".to_owned(),
                     Err(error) => format!("撤销设备信任失败 · {error}"),
@@ -660,6 +833,7 @@ impl FreeSyncWindow {
             self.revoke_device(device_id, cx);
         } else {
             self.confirm_revoke = Some(device_id);
+            self.notice_error = false;
             self.notice = "再次点击确认撤销信任".to_owned();
             cx.notify();
         }
@@ -670,6 +844,7 @@ impl FreeSyncWindow {
             return;
         }
         self.loading = true;
+        self.notice_error = false;
         self.notice = "正在清空本机剪贴板…".to_owned();
         let task = cx.background_spawn(async {
             IpcClient::connect("freesync-ui").and_then(|mut client| client.clear_clipboard())
@@ -678,11 +853,116 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) => "本机剪贴板已清空".to_owned(),
                     Err(error) => format!("清空剪贴板失败 · {error}"),
                 };
                 view.refresh_async(cx, None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_sharing_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.notice_error = false;
+        self.notice = if paused {
+            "正在暂停共享…"
+        } else {
+            "正在恢复共享…"
+        }
+        .into();
+        let task = cx.background_spawn(async move {
+            IpcClient::connect("freesync-ui")
+                .and_then(|mut client| client.set_sharing_paused(paused))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.loading = false;
+                view.notice_error = result.is_err();
+                view.notice = match result {
+                    Ok(()) => if paused {
+                        "已暂停共享，信任与布局已保留"
+                    } else {
+                        "已恢复共享，正在等待设备连接"
+                    }
+                    .into(),
+                    Err(error) => format!("更新共享状态失败 · {error}"),
+                };
+                view.refresh_async(cx, None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_transfer(&mut self, transfer: TransferInfo, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.notice_error = false;
+        self.notice = "正在取消传输…".into();
+        let task = cx.background_spawn(async move {
+            IpcClient::connect("freesync-ui").and_then(|mut client| {
+                client.cancel_transfer(
+                    &transfer.session_id,
+                    &transfer.transfer_id,
+                    transfer.direction,
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.loading = false;
+                view.notice_error = result.is_err();
+                view.notice = match result {
+                    Ok(()) => "已取消传输".into(),
+                    Err(error) => format!("取消传输失败 · {error}"),
+                };
+                view.refresh_async(cx, None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(gpui_kit::gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要发送的文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picker.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            let value = path.to_string_lossy().into_owned();
+                            view.file_path
+                                .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+                            view.sync_file_preview(&value, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        view.notice_error = true;
+                        view.notice = format!("无法选择文件 · {error}");
+                    }
+                    Err(error) => {
+                        view.notice_error = true;
+                        view.notice = format!("文件选择器未完成 · {error}");
+                    }
+                }
                 cx.notify();
             });
         })
@@ -695,18 +975,20 @@ impl FreeSyncWindow {
         }
         let path = path.trim().to_owned();
         if path.is_empty() {
+            self.notice_error = true;
             self.notice = "请输入要发送的文件路径".to_owned();
             return;
         }
-        let Some(session_id) = self
-            .sessions
-            .first()
-            .map(|session| session.session_id.clone())
+        let Some(session_id) =
+            selected_session(&self.sessions, self.selected_session_id.as_deref())
+                .map(|session| session.session_id.clone())
         else {
-            self.notice = "请先建立认证会话，再发送文件".to_owned();
+            self.notice_error = true;
+            self.notice = "请选择接收设备，再发送文件".to_owned();
             return;
         };
         self.loading = true;
+        self.notice_error = false;
         self.notice = "正在准备文件传输…".to_owned();
         let task = cx.background_spawn(async move {
             IpcClient::connect("freesync-ui")
@@ -716,34 +998,10 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) => "文件已开始流式传输".to_owned(),
                     Err(error) => format!("文件传输启动失败 · {error}"),
-                };
-                view.refresh_async(cx, None);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn paste_file_offer(&mut self, offer: FileOfferInfo, cx: &mut Context<Self>) {
-        if self.loading {
-            return;
-        }
-        self.loading = true;
-        self.notice = format!("正在按需准备 {} 个文件…", offer.files.len());
-        let task = cx.background_spawn(async move {
-            IpcClient::connect("freesync-ui")
-                .and_then(|mut client| client.paste_file_offer(&offer.session_id, &offer.offer_id))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |view, cx| {
-                view.loading = false;
-                view.notice = match result {
-                    Ok(()) => "已请求远端文件，传输完成后将自动写入剪贴板".to_owned(),
-                    Err(error) => format!("按需准备文件失败 · {error}"),
                 };
                 view.refresh_async(cx, None);
                 cx.notify();
@@ -757,6 +1015,7 @@ impl FreeSyncWindow {
             return;
         }
         self.loading = true;
+        self.notice_error = false;
         self.notice = match &offer.kind {
             ClipboardOfferKind::Text { .. } => "正在按需准备文本…".to_owned(),
             ClipboardOfferKind::Image { .. } => "正在按需准备图片…".to_owned(),
@@ -773,6 +1032,7 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(()) => "已请求远端内容，传输完成后将自动写入剪贴板".to_owned(),
                     Err(error) => format!("按需准备剪贴板内容失败 · {error}"),
@@ -815,46 +1075,26 @@ impl FreeSyncWindow {
         layout
     }
 
-    fn move_layout_device(&mut self, device_id: String, side: i32, cx: &mut Context<Self>) {
+    fn move_layout_device(&mut self, device_id: String, side: Side, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
-        let mut next_layout = self.effective_layout();
-        let Some(local) = next_layout
-            .devices
-            .iter()
-            .find(|device| device.device_id == self.device_id)
-            .cloned()
-        else {
-            return;
-        };
-        if device_id == self.device_id {
-            return;
-        }
-        let Some(target) = next_layout
-            .devices
-            .iter()
-            .find(|device| device.device_id == device_id)
-        else {
-            return;
-        };
-        let x = if side < 0 {
-            local.x.saturating_sub(target.width as i32)
-        } else {
-            local.x.saturating_add(local.width as i32)
-        };
-        for device in &mut next_layout.devices {
-            if device.device_id == device_id {
-                device.enabled = side != 0;
-                if device.enabled {
-                    device.x = x;
-                    device.y = local.y;
+        let next_layout =
+            match placed_layout(&self.effective_layout(), &self.device_id, &device_id, side)
+                .and_then(|layout| {
+                    layout.validate()?;
+                    Ok(layout)
+                }) {
+                Ok(layout) => layout,
+                Err(error) => {
+                    self.notice_error = true;
+                    self.notice = error;
+                    cx.notify();
+                    return;
                 }
-            } else if side != 0 && device.x == x && device.device_id != self.device_id {
-                device.enabled = false;
-            }
-        }
+            };
         self.loading = true;
+        self.notice_error = false;
         self.notice = "正在保存屏幕布局…".to_owned();
         let task = cx.background_spawn(async move {
             IpcClient::connect("freesync-ui")
@@ -865,6 +1105,7 @@ impl FreeSyncWindow {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.loading = false;
+                view.notice_error = result.is_err();
                 view.notice = match result {
                     Ok(layout) => {
                         view.layout = layout;
@@ -878,1674 +1119,1583 @@ impl FreeSyncWindow {
         .detach();
     }
 }
-
-fn stat_card(
-    icon_name: IconName,
-    label: &'static str,
-    value: String,
-    detail: &'static str,
-    accent: Hsla,
+fn panel(
+    title: impl Into<String>,
+    description: impl Into<String>,
     colors: &UiColors,
-) -> impl IntoElement {
+) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+    let title = title.into();
     div()
+        .id(format!("panel-{title}"))
+        .w_full()
+        .min_w(px(0.))
+        .flex_shrink_0()
+        .v_flex()
+        .gap_4()
+        .p_5()
+        .rounded(px(14.))
+        .bg(colors.panel)
+        .border_1()
+        .border_color(colors.border)
+        .child(
+            div()
+                .v_flex()
+                .gap_1()
+                .child(Label::new(title).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+                .child(
+                    Label::new(description.into())
+                        .text_color(colors.muted)
+                        .text_sm(),
+                ),
+        )
+}
+
+fn empty_state(
+    icon: IconName,
+    title: &str,
+    detail: &str,
+    colors: &UiColors,
+) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+    div()
+        .id(format!("empty-{title}"))
+        .w_full()
+        .min_h(px(152.))
+        .v_flex()
+        .gap_3()
+        .items_center()
+        .justify_center()
+        .p_5()
+        .rounded(px(10.))
+        .bg(colors.background)
+        .child(Icon::new(icon).size(px(28.)).text_color(colors.muted))
+        .child(Label::new(title.to_owned()).font_weight(gpui_kit::FontWeight::MEDIUM))
+        .child(
+            Label::new(detail.to_owned())
+                .text_color(colors.muted)
+                .text_sm(),
+        )
+}
+
+fn info_row(
+    label: &str,
+    value: impl Into<String>,
+    colors: &UiColors,
+) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+    div()
+        .id(format!("info-{label}"))
+        .w_full()
+        .min_w(px(0.))
+        .v_flex()
+        .gap_1()
+        .child(
+            Label::new(label.to_owned())
+                .text_color(colors.muted)
+                .text_xs(),
+        )
+        .child(
+            Label::new(value.into())
+                .w_full()
+                .whitespace_normal()
+                .text_sm(),
+        )
+}
+
+fn metric(
+    label: &str,
+    value: impl Into<String>,
+    colors: &UiColors,
+) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+    div()
+        .id(format!("metric-{label}"))
         .flex_1()
-        .min_w(px(180.))
-        .min_h(px(112.))
-        .p_4()
+        .min_w(px(155.))
         .v_flex()
         .gap_2()
+        .p_4()
         .rounded(px(12.))
         .bg(colors.panel)
         .border_1()
         .border_color(colors.border)
-        .shadow_sm()
         .child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .child(Icon::new(icon_name).size_4().text_color(accent))
-                .child(Label::new(detail).text_color(colors.muted).text_xs()),
-        )
-        .child(
-            Label::new(value)
+            Label::new(value.into())
                 .text_lg()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD),
         )
-        .child(Label::new(label).text_color(colors.muted).text_xs())
+        .child(
+            Label::new(label.to_owned())
+                .text_color(colors.muted)
+                .text_sm(),
+        )
 }
 
-fn device_card(
-    name: String,
-    subtitle: &'static str,
-    address: String,
-    local: bool,
-    trusted: bool,
-    actions: Vec<Button>,
-    colors: &UiColors,
-) -> impl IntoElement {
-    let status = if local {
-        Tag::success().small().child("本机")
-    } else if trusted {
-        Tag::success().small().child("已信任")
-    } else {
-        Tag::warning().small().child("待配对")
-    };
-    let icon_name = if local {
-        IconName::Cpu
-    } else {
-        IconName::Network
-    };
-    let icon_background = if local || trusted {
-        colors.success
-    } else {
-        colors.primary
-    };
-
-    let mut card = div()
-        .w(px(232.))
-        .min_h(px(156.))
-        .p_4()
-        .v_flex()
-        .gap_3()
-        .rounded(px(12.))
-        .bg(colors.panel)
-        .border_1()
-        .border_color(if trusted || local {
-            colors.success
-        } else {
-            colors.border
+fn fingerprint(key: &[u8; 32]) -> String {
+    key.chunks(4)
+        .map(|part| {
+            part.iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>()
         })
-        .shadow_sm()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl FreeSyncWindow {
+    fn navigate_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        page: Page,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .label(label)
+            .primary()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.active_nav = page;
+                this.confirm_revoke = None;
+                cx.notify();
+            }))
+    }
+
+    fn overview_page(&self, colors: &UiColors, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let connected = !self.sessions.is_empty();
+        let paused = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.sharing_paused);
+        let title = if paused {
+            "按你的节奏，随时继续"
+        } else if connected {
+            "设备已连接，继续你的工作"
+        } else {
+            "让设备一起工作"
+        };
+        let detail = if paused {
+            "共享已暂停，设备信任和屏幕方位会保留。恢复后会重新连接你的设备。"
+        } else if connected {
+            "复制文本、图片或文件，然后在另一台设备的目标应用中粘贴。设置屏幕方位后，还可以跨屏使用键鼠。"
+        } else {
+            "在两台设备启动 FreeSync，完成一次安全配对。以后可在同一局域网内重新连接。"
+        };
+        let mut page = div()
+            .v_flex()
+            .gap_5()
+            .child(
+                panel(title, detail, colors).child(
+                    div()
+                        .h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(if paused {
+                            Button::new("overview-resume")
+                                .label("恢复跨设备共享")
+                                .primary()
+                                .disabled(self.loading || !self.daemon_online)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_sharing_paused(false, cx);
+                                    cx.notify();
+                                }))
+                        } else {
+                            self.navigate_button(
+                                "overview-connect",
+                                if connected {
+                                    "调整屏幕布局"
+                                } else {
+                                    "连接第一台设备"
+                                },
+                                if connected {
+                                    Page::Layout
+                                } else {
+                                    Page::Devices
+                                },
+                                cx,
+                            )
+                        })
+                        .child(
+                            Button::new("overview-clipboard")
+                                .label("查看共享剪贴板")
+                                .secondary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_nav = Page::Clipboard;
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(metric(
+                        "当前已连接",
+                        format!("{} 台设备", self.sessions.len()),
+                        colors,
+                    ))
+                    .child(metric("发现的设备", self.devices.len().to_string(), colors))
+                    .child(metric(
+                        "可按需获取的内容",
+                        self.clipboard_offers.len().to_string(),
+                        colors,
+                    )),
+            );
+        if !connected && !paused {
+            let mut guide = panel(
+                "开始使用",
+                "配对完成后，连接与布局各有清晰的状态提示",
+                colors,
+            );
+            for (number, title, detail, destination) in [
+                (
+                    "1",
+                    "发现并配对设备",
+                    "两端核对相同的比较码，分别批准配对。搜索不到时，可用 IP 地址添加。",
+                    Page::Devices,
+                ),
+                (
+                    "2",
+                    "安排屏幕方位",
+                    "选择左侧、右侧、上方或下方，鼠标越过相应边缘切换设备。",
+                    Page::Layout,
+                ),
+                (
+                    "3",
+                    "复制，然后粘贴",
+                    "文本、图片、文件沿用相同操作，远端内容会先提供预览。",
+                    Page::Clipboard,
+                ),
+            ] {
+                guide = guide.child(
+                    div()
+                        .id(format!("guide-{number}"))
+                        .h_flex()
+                        .items_center()
+                        .gap_4()
+                        .child(
+                            div()
+                                .size(px(30.))
+                                .rounded_full()
+                                .bg(colors.background)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Label::new(number)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .v_flex()
+                                .gap_1()
+                                .child(Label::new(title))
+                                .child(Label::new(detail).text_color(colors.muted).text_sm()),
+                        )
+                        .child(
+                            Button::new(format!("guide-{number}"))
+                                .label("前往")
+                                .text()
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_nav = destination;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            page = page.child(guide);
+        } else if connected {
+            let mut connections = panel("正在协同的设备", "连接状态由后台服务实时提供", colors);
+            for session in &self.sessions {
+                connections = connections.child(
+                    div()
+                        .id(format!("session-{}", session.session_id))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .h_flex()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Network)
+                                        .size_5()
+                                        .text_color(colors.success),
+                                )
+                                .child(
+                                    Label::new(session.device_name.clone())
+                                        .flex_1()
+                                        .min_w(px(0.)),
+                                ),
+                        )
+                        .child(Tag::success().small().child("已连接")),
+                );
+            }
+            page = page.child(connections);
+        }
+        if let Some(runtime) = &self.runtime {
+            for (title, feature) in [
+                ("键鼠控制", &runtime.input_capture),
+                ("粘贴快捷键", &runtime.paste_capture),
+            ] {
+                if !feature.ready {
+                    page = page.child(
+                        panel(format!("{title}需要处理"), feature.message.clone(), colors).child(
+                            self.navigate_button(
+                                if title == "键鼠控制" {
+                                    "input-help"
+                                } else {
+                                    "paste-help"
+                                },
+                                "查看诊断与恢复",
+                                Page::Settings,
+                                cx,
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
+        page.into_any_element()
+    }
+
+    fn devices_page(&self, colors: &UiColors, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let mut page = div().v_flex().gap_5();
+        if !self.pending_pairings.is_empty() {
+            let mut pending = panel(
+                "核对并批准配对",
+                "请亲自核对两端的设备名称与比较码。只有完全相同才批准，两台设备都需要确认。",
+                colors,
+            );
+            for pairing in &self.pending_pairings {
+                let approve_id = pairing.session_id.clone();
+                let reject_id = pairing.session_id.clone();
+                pending = pending.child(
+                    div()
+                        .id(format!("pairing-{}", pairing.session_id))
+                        .v_flex()
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(colors.warning)
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.))
+                                        .gap_2()
+                                        .child(
+                                            Label::new(pairing.device_name.clone())
+                                                .w_full()
+                                                .whitespace_normal()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                                        )
+                                        .child(
+                                            Label::new(pairing.comparison_code.clone())
+                                                .text_lg()
+                                                .text_color(colors.primary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_shrink_0()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(format!("approve-{approve_id}"))
+                                                .label("比较码相同，批准")
+                                                .primary()
+                                                .disabled(self.loading || !self.daemon_online)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.decide_pairing(
+                                                        approve_id.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(format!("reject-{reject_id}"))
+                                                .label("拒绝")
+                                                .secondary()
+                                                .disabled(self.loading || !self.daemon_online)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.decide_pairing(
+                                                        reject_id.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(info_row("设备 ID", pairing.device_id.clone(), colors))
+                        .child(info_row(
+                            "身份公钥",
+                            fingerprint(&pairing.public_key),
+                            colors,
+                        )),
+                );
+            }
+            page = page.child(pending);
+        }
+        let mut devices = panel(
+            "你的设备",
+            "发现、信任与连接是独立状态。已信任设备可以再次连接，撤销信任会断开会话。",
+            colors,
+        );
+        devices = devices.child(
+            div()
+                .h_flex()
+                .gap_3()
+                .items_center()
+                .p_3()
+                .rounded(px(10.))
+                .bg(colors.background)
+                .child(Icon::new(IconName::Cpu).size_5().text_color(colors.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .v_flex()
+                        .gap_1()
+                        .child(Label::new(self.device_name.clone()))
+                        .child(
+                            Label::new(self.device_id.clone())
+                                .text_xs()
+                                .text_color(colors.muted),
+                        ),
+                )
+                .child(Tag::info().small().child("本机")),
+        );
+        if self.devices.is_empty() {
+            devices = devices.child(empty_state(
+                IconName::Network,
+                "还没有发现其他设备",
+                "确认两端在同一局域网，并已启动 FreeSync。也可以使用下方 IP 地址添加。",
+                colors,
+            ));
+        }
+        for device in &self.devices {
+            let connected = self
+                .sessions
+                .iter()
+                .any(|s| s.device_id == device.device_id);
+            let mut actions = div()
+                .h_flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2();
+            if device.trusted {
+                if !connected {
+                    let id = device.device_id.clone();
+                    actions = actions.child(
+                        Button::new(format!("connect-{id}"))
+                            .label("连接")
+                            .primary()
+                            .small()
+                            .disabled(self.loading || !self.daemon_online)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connect_device(id.clone(), cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                let id = device.device_id.clone();
+                let confirming = self.confirm_revoke.as_deref() == Some(id.as_str());
+                actions = actions.child(
+                    Button::new(format!("revoke-{id}"))
+                        .label(if confirming {
+                            "确认撤销并断开"
+                        } else {
+                            "撤销信任"
+                        })
+                        .text()
+                        .small()
+                        .disabled(self.loading || !self.daemon_online)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_revoke_device(id.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+                if confirming {
+                    actions = actions.child(
+                        Button::new(format!("cancel-revoke-{}", device.device_id))
+                            .label("取消")
+                            .text()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_revoke = None;
+                                this.notice.clear();
+                                cx.notify();
+                            })),
+                    );
+                }
+            } else {
+                let id = device.device_id.clone();
+                actions = actions.child(
+                    Button::new(format!("pair-{id}"))
+                        .label("发起配对")
+                        .primary()
+                        .small()
+                        .disabled(self.loading || !self.daemon_online)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_pairing(id.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            devices = devices.child(
+                div()
+                    .id(format!("device-{}", device.device_id))
+                    .v_flex()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .gap_1()
+                                    .child(
+                                        Label::new(device.device_name.clone())
+                                            .w_full()
+                                            .whitespace_normal()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        Label::new(device_state(device.trusted, connected))
+                                            .text_sm()
+                                            .text_color(if connected {
+                                                colors.success
+                                            } else {
+                                                colors.muted
+                                            }),
+                                    ),
+                            )
+                            .child(actions),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "{} · 配对 {} · 会话 {}",
+                            device.addresses.join(" / "),
+                            device.port,
+                            device.session_port
+                        ))
+                        .text_xs()
+                        .text_color(colors.muted),
+                    )
+                    .child(info_row("设备 ID", device.device_id.clone(), colors)),
+            );
+        }
+        let ip = self.manual_ip.clone();
+        let pairing = self.manual_pairing_port.clone();
+        let session = self.manual_session_port.clone();
+        page.child(devices).child(panel("通过 IP 添加设备", "自动发现不可用时，输入对端 IP 和其“设置与诊断”显示的端口。添加后仍需在两端确认配对。", colors)
+            .child(Input::new(&self.manual_ip).w_full())
+            .child(div().h_flex().gap_3()
+                .child(div().flex_1().v_flex().gap_1().child(Label::new("配对端口").text_xs().text_color(colors.muted)).child(Input::new(&self.manual_pairing_port)))
+                .child(div().flex_1().v_flex().gap_1().child(Label::new("会话端口").text_xs().text_color(colors.muted)).child(Input::new(&self.manual_session_port)))
+                .child(Button::new("add-manual").label("添加设备").primary().disabled(self.loading || !self.daemon_online)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let ip = ip.read(cx).value().to_string();
+                        let pairing = pairing.read(cx).value().to_string();
+                        let session = session.read(cx).value().to_string();
+                        this.add_manual_device(ip, pairing, session, cx); cx.notify();
+                    }))))).into_any_element()
+    }
+
+    fn device_label(&self, id: &str) -> String {
+        if id == self.device_id {
+            return format!("{} · 本机", self.device_name);
+        }
+        self.sessions
+            .iter()
+            .find(|s| s.device_id == id)
+            .map(|s| s.device_name.clone())
+            .or_else(|| {
+                self.devices
+                    .iter()
+                    .find(|d| d.device_id == id)
+                    .map(|d| d.device_name.clone())
+            })
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    fn layout_page(&self, colors: &UiColors, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let layout = self.effective_layout();
+        let mut drawing = div()
+            .w_full()
+            .h(px(280.))
+            .relative()
+            .overflow_hidden()
+            .rounded(px(10.))
+            .bg(colors.background);
+        let enabled = layout
+            .devices
+            .iter()
+            .filter(|d| d.enabled)
+            .collect::<Vec<_>>();
+        if !enabled.is_empty() {
+            let min_x = enabled.iter().map(|d| i64::from(d.x)).min().unwrap_or(0);
+            let min_y = enabled.iter().map(|d| i64::from(d.y)).min().unwrap_or(0);
+            let max_x = enabled
+                .iter()
+                .map(|d| i64::from(d.x) + i64::from(d.width))
+                .max()
+                .unwrap_or(1920);
+            let max_y = enabled
+                .iter()
+                .map(|d| i64::from(d.y) + i64::from(d.height))
+                .max()
+                .unwrap_or(1080);
+            let scale = (600. / (max_x - min_x).max(1) as f32)
+                .min(220. / (max_y - min_y).max(1) as f32)
+                .min(0.12);
+            for screen in enabled {
+                let local = screen.device_id == self.device_id;
+                let online = local
+                    || self
+                        .sessions
+                        .iter()
+                        .any(|s| s.device_id == screen.device_id);
+                drawing = drawing.child(
+                    div()
+                        .id(format!("screen-{}", screen.device_id))
+                        .absolute()
+                        .left(px(24. + (i64::from(screen.x) - min_x) as f32 * scale))
+                        .top(px(25. + (i64::from(screen.y) - min_y) as f32 * scale))
+                        .w(px((screen.width as f32 * scale - 6.).max(42.)))
+                        .h(px((screen.height as f32 * scale - 6.).max(38.)))
+                        .p_3()
+                        .v_flex()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .border_2()
+                        .border_color(if local {
+                            colors.primary
+                        } else if online {
+                            colors.success
+                        } else {
+                            colors.muted
+                        })
+                        .bg(colors.panel)
+                        .child(
+                            Icon::new(if local {
+                                IconName::Cpu
+                            } else {
+                                IconName::Network
+                            })
+                            .size_5()
+                            .text_color(if local {
+                                colors.primary
+                            } else {
+                                colors.success
+                            }),
+                        )
+                        .child(Label::new(self.device_label(&screen.device_id)).text_xs())
+                        .child(
+                            Label::new(if online {
+                                format!("布局 {} × {}", screen.width, screen.height)
+                            } else {
+                                "未连接".to_owned()
+                            })
+                            .text_xs()
+                            .text_color(colors.muted),
+                        ),
+                );
+            }
+        }
+        let mut page = div().v_flex().gap_5().child(
+            panel(
+                "屏幕方位",
+                "当前支持设备主屏之间切换。示意图采用布局单位，位置会自动保存，离线设备连接后生效。",
+                colors,
+            )
+            .child(drawing),
+        );
+        let peers = layout
+            .devices
+            .iter()
+            .filter(|d| d.device_id != self.device_id)
+            .collect::<Vec<_>>();
+        if peers.is_empty() {
+            page = page.child(
+                panel(
+                    "添加一块屏幕",
+                    "连接设备后，在这里选择其相对本机的方位",
+                    colors,
+                )
+                .child(self.navigate_button(
+                    "layout-connect",
+                    "前往连接设备",
+                    Page::Devices,
+                    cx,
+                )),
+            );
+        } else {
+            let local = layout
+                .devices
+                .iter()
+                .find(|d| d.device_id == self.device_id);
+            let mut positions = panel(
+                "安排设备位置",
+                "将设备放到与桌面一致的方位。同一区域已有设备时，原设备会停用，可随时重新安排。",
+                colors,
+            );
+            for peer in peers {
+                let selected = if !peer.enabled {
+                    Side::Disabled
+                } else if let Some(local) = local {
+                    if peer.x < local.x {
+                        Side::Left
+                    } else if peer.x > local.x {
+                        Side::Right
+                    } else if peer.y < local.y {
+                        Side::Above
+                    } else {
+                        Side::Below
+                    }
+                } else {
+                    Side::Disabled
+                };
+                let mut buttons = div().h_flex().gap_2().flex_wrap();
+                for side in Side::ALL {
+                    let id = peer.device_id.clone();
+                    buttons = buttons.child(
+                        Button::new(format!("place-{id}-{side:?}"))
+                            .label(side.label())
+                            .secondary()
+                            .small()
+                            .toggled(side == selected)
+                            .disabled(self.loading || !self.daemon_online)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_layout_device(id.clone(), side, cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+                positions = positions.child(
+                    div()
+                        .id(format!("position-{}", peer.device_id))
+                        .v_flex()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(colors.background)
+                        .child(Label::new(self.device_label(&peer.device_id)))
+                        .child(buttons),
+                );
+            }
+            page = page.child(positions);
+        }
+        page.child(panel("使用提示", format!("当前跨设备控制使用两端主屏。先允许系统输入控制，再移动鼠标越过已设置的主屏边缘。按 {} 可立即将控制权收回本机。", release_control_shortcut(cfg!(target_os = "macos"))), colors)).into_any_element()
+    }
+
+    fn clipboard_page(&self, colors: &UiColors, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let mut remote = panel(
+            "远端剪贴板",
+            "在源设备复制后，这里会显示预览。通常可直接在目标应用按 Ctrl + V 或 ⌘ V，也可先点“准备粘贴”。",
+            colors,
+        );
+        if self.clipboard_offers.is_empty() {
+            remote = remote.child(empty_state(
+                IconName::Copy,
+                "等待远端复制内容",
+                "复制文本、图片或文件。会话连接后，预览会自动出现。",
+                colors,
+            ));
+        }
+        for offer in &self.clipboard_offers {
+            let (kind, detail) = offer_summary(&offer.kind);
+            let action = offer.clone();
+            remote = remote.child(
+                div()
+                    .id(format!("offer-{}-{}", offer.session_id, offer.offer_id))
+                    .v_flex()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(10.))
+                    .bg(colors.background)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Tag::info().small().child(kind))
+                                    .child(
+                                        Label::new(offer.device_name.clone())
+                                            .flex_1()
+                                            .min_w(px(0.)),
+                                    ),
+                            )
+                            .child(
+                                Button::new(format!(
+                                    "paste-{}-{}",
+                                    offer.session_id, offer.offer_id
+                                ))
+                                .label("准备粘贴")
+                                .primary()
+                                .small()
+                                .disabled(self.loading || !self.daemon_online)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.paste_clipboard_offer(action.clone(), cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(Label::new(detail).text_sm().text_color(colors.muted)),
+            );
+        }
+        let (kind, local_detail) = local_clipboard_summary(self.clipboard.as_ref());
+        let local = panel(
+            "本机剪贴板",
+            "此预览来自最近一次刷新。后台会持续分享新的复制内容，空闲轮询不会反复读取图片。",
+            colors,
+        )
+        .child(div().h_flex().child(Tag::info().small().child(kind)))
+        .child(Label::new(local_detail).text_sm())
         .child(
             div()
                 .h_flex()
-                .items_center()
-                .justify_between()
+                .gap_2()
+                .child(
+                    Button::new("refresh-clipboard")
+                        .label("刷新预览")
+                        .secondary()
+                        .small()
+                        .disabled(self.loading || !self.daemon_online)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_async(cx, Some("剪贴板预览已刷新".into()));
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("clear-clipboard")
+                        .label("清空本机剪贴板")
+                        .text()
+                        .small()
+                        .disabled(self.loading || !self.daemon_online)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_clipboard(cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        let mut page = div()
+            .v_flex()
+            .gap_5()
+            .child(remote)
+            .child(self.transfers_panel(colors, cx))
+            .child(local)
+            .child(
+                Button::new("toggle-advanced")
+                    .label(if self.show_advanced_sender {
+                        "收起手动文件发送"
+                    } else {
+                        "高级工具 · 手动发送单个文件"
+                    })
+                    .text()
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_advanced_sender = !this.show_advanced_sender;
+                        cx.notify();
+                    })),
+            );
+        if self.show_advanced_sender {
+            let mut targets = div().h_flex().gap_2().flex_wrap();
+            for session in &self.sessions {
+                let id = session.session_id.clone();
+                targets = targets.child(
+                    Button::new(format!("target-{id}"))
+                        .label(session.device_name.clone())
+                        .secondary()
+                        .small()
+                        .toggled(self.selected_session_id.as_deref() == Some(id.as_str()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_session_id = Some(id.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+            if self.sessions.is_empty() {
+                targets = targets.child(
+                    Label::new("请先连接接收设备")
+                        .text_color(colors.muted)
+                        .text_sm(),
+                );
+            }
+            let preview = match &self.file_preview_state {
+                Some(Ok((name, size))) => format!("{name} · {}", format_bytes(*size)),
+                Some(Err(message)) => message.clone(),
+                None => "支持普通文件，复制文件后跨设备粘贴也可以完成传输".into(),
+            };
+            let file_path = self.file_path.clone();
+            page = page.child(
+                panel(
+                    "手动文件发送",
+                    "请明确选择接收设备。路径与发送操作仅用于此工具。",
+                    colors,
+                )
+                .child(Label::new("接收设备").text_xs().text_color(colors.muted))
+                .child(targets)
                 .child(
                     div()
-                        .size(px(36.))
-                        .rounded(px(10.))
-                        .bg(icon_background)
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(icon_name).size_5().text_color(colors.foreground)),
+                        .h_flex()
+                        .gap_2()
+                        .child(Input::new(&self.file_path).flex_1().min_w(px(0.)))
+                        .child(
+                            Button::new("choose-file")
+                                .label("选择文件")
+                                .secondary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_file(window, cx);
+                                })),
+                        ),
                 )
-                .child(status),
-        )
-        .child(
-            Label::new(name)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(colors.foreground),
-        )
-        .child(Label::new(subtitle).text_color(colors.muted).text_xs())
-        .child(Label::new(address).text_color(colors.muted).text_xs());
-    if !actions.is_empty() {
-        card = card.child(div().h_flex().items_center().gap_2().children(actions));
+                .child(Label::new(preview).text_sm().text_color(colors.muted))
+                .child(
+                    Button::new("send-file")
+                        .label("发送到所选设备")
+                        .primary()
+                        .disabled(
+                            self.loading
+                                || !self.daemon_online
+                                || selected_session(
+                                    &self.sessions,
+                                    self.selected_session_id.as_deref(),
+                                )
+                                .is_none()
+                                || !matches!(self.file_preview_state, Some(Ok(_))),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let path = file_path.read(cx).value().to_string();
+                            this.send_file(path, cx);
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        page.into_any_element()
     }
-    card
+
+    fn transfers_panel(
+        &self,
+        colors: &UiColors,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+        let mut transfers = panel(
+            "传输记录",
+            "显示进行中的传输与最近 15 条记录。内容准备完成后可粘贴，失败时可从远端预览重新请求。",
+            colors,
+        );
+        if self.transfers.is_empty() {
+            return transfers.child(
+                Label::new("暂无传输记录")
+                    .text_sm()
+                    .text_color(colors.muted),
+            );
+        }
+        for transfer in self
+            .transfers
+            .iter()
+            .filter(|transfer| active_transfer(&transfer.state))
+            .chain(
+                self.transfers
+                    .iter()
+                    .filter(|transfer| !active_transfer(&transfer.state))
+                    .take(15),
+            )
+        {
+            let state = match transfer.state {
+                TransferState::Queued => "等待传输",
+                TransferState::Transferring => "传输中",
+                TransferState::Preparing => "正在准备粘贴",
+                TransferState::Ready => "可粘贴",
+                TransferState::Completed => "已完成",
+                TransferState::Cancelled => "已取消",
+                TransferState::Failed => "失败",
+            };
+            let direction = match transfer.direction {
+                TransferDirection::Incoming => "来自",
+                TransferDirection::Outgoing => "发送到",
+            };
+            let progress = if transfer.total_bytes == 0 {
+                state.to_owned()
+            } else {
+                format!(
+                    "{} / {} · {state}",
+                    format_bytes(transfer.completed_bytes),
+                    format_bytes(transfer.total_bytes)
+                )
+            };
+            let ratio = if transfer.total_bytes == 0 {
+                0.
+            } else {
+                (transfer.completed_bytes as f64 / transfer.total_bytes as f64).clamp(0., 1.) as f32
+            };
+            let mut row = div()
+                .id(format!(
+                    "transfer-{}-{}-{:?}",
+                    transfer.session_id, transfer.transfer_id, transfer.direction
+                ))
+                .v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(px(10.))
+                .bg(colors.background)
+                .child(
+                    div()
+                        .h_flex()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            Label::new(transfer.name.clone())
+                                .text_sm()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .child(Label::new(state).text_xs().text_color(
+                            if transfer.state == TransferState::Failed {
+                                colors.danger
+                            } else {
+                                colors.muted
+                            },
+                        )),
+                )
+                .child(
+                    Label::new(format!("{direction} {} · {progress}", transfer.device_name))
+                        .text_xs()
+                        .text_color(colors.muted),
+                );
+            if matches!(
+                transfer.state,
+                TransferState::Transferring | TransferState::Preparing | TransferState::Queued
+            ) {
+                row = row.child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(colors.border)
+                        .child(
+                            div()
+                                .w(gpui_kit::relative(ratio))
+                                .h_full()
+                                .rounded_full()
+                                .bg(colors.primary),
+                        ),
+                );
+            }
+            if let Some(error) = &transfer.error {
+                row = row.child(
+                    Label::new(error.clone())
+                        .text_sm()
+                        .text_color(colors.danger),
+                );
+            }
+            if matches!(
+                transfer.state,
+                TransferState::Queued | TransferState::Transferring | TransferState::Preparing
+            ) {
+                let cancel = transfer.clone();
+                row = row.child(
+                    Button::new(format!(
+                        "cancel-{}-{:?}",
+                        transfer.transfer_id, transfer.direction
+                    ))
+                    .label("取消传输")
+                    .text()
+                    .small()
+                    .disabled(self.loading || !self.daemon_online)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_transfer(cancel.clone(), cx);
+                        cx.notify();
+                    })),
+                );
+            }
+            transfers = transfers.child(row);
+        }
+        transfers
+    }
+
+    fn settings_page(&self, colors: &UiColors, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let identity = panel(
+            "本机身份",
+            "设备 ID 保持稳定，供配对核对与问题排查使用",
+            colors,
+        )
+        .child(info_row("设备名称", self.device_name.clone(), colors))
+        .child(info_row("设备 ID", self.device_id.clone(), colors))
+        .child(info_row(
+            "接收文件目录",
+            self.transfer_directory.clone(),
+            colors,
+        ));
+        let mut service = panel("后台服务", self.daemon_status.clone(), colors);
+        if let Some(runtime) = &self.runtime {
+            service = service
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_4()
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_5()
+                                .child(info_row("版本", runtime.version.clone(), colors).flex_1())
+                                .child(
+                                    info_row("运行平台", runtime.platform.clone(), colors).flex_1(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_5()
+                                .child(
+                                    info_row("配对端口", runtime.pairing_port.to_string(), colors)
+                                        .flex_1(),
+                                )
+                                .child(
+                                    info_row("会话端口", runtime.session_port.to_string(), colors)
+                                        .flex_1(),
+                                ),
+                        ),
+                )
+                .child(info_row("日志目录", runtime.log_directory.clone(), colors));
+        } else {
+            service = service.child(
+                Label::new("运行信息暂不可用，连接后台服务后重试")
+                    .text_sm()
+                    .text_color(colors.muted),
+            );
+        }
+        service = service.child(
+            Button::new("settings-start-service")
+                .label(if self.daemon_online {
+                    "重新检查服务"
+                } else {
+                    "启动后台服务"
+                })
+                .secondary()
+                .disabled(self.loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = "正在检查并启动后台服务…".into();
+                    this.refresh_snapshot(cx, Some("后台服务状态已更新".into()), true);
+                    cx.notify();
+                })),
+        );
+        let mut permissions = panel(
+            "系统输入与粘贴",
+            "以下状态来自后台服务的实际初始化结果",
+            colors,
+        );
+        if let Some(runtime) = &self.runtime {
+            for (title, status) in [
+                ("键鼠控制", &runtime.input_capture),
+                ("粘贴快捷键捕获", &runtime.paste_capture),
+            ] {
+                permissions = permissions.child(
+                    div()
+                        .id(format!("capability-{title}"))
+                        .v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(colors.background)
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new(title))
+                                .child(
+                                    Label::new(if status.ready {
+                                        "已就绪"
+                                    } else {
+                                        "需要处理"
+                                    })
+                                    .text_sm()
+                                    .text_color(
+                                        if status.ready {
+                                            colors.success
+                                        } else {
+                                            colors.warning
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            Label::new(status.message.clone())
+                                .text_sm()
+                                .text_color(colors.muted),
+                        ),
+                );
+            }
+        } else {
+            permissions = permissions.child(
+                Label::new("尚未获得权限状态")
+                    .text_sm()
+                    .text_color(colors.muted),
+            );
+        }
+        let help = if cfg!(target_os = "macos") {
+            "在“系统设置 → 隐私与安全性”中允许 FreeSync 的辅助功能与输入监控。如修改了权限，请退出并重新启动 FreeSync 后检查。两端均需允许输入控制。"
+        } else if cfg!(target_os = "windows") {
+            "请允许 FreeSync 通过专用网络防火墙。控制以管理员权限运行的应用时，FreeSync 也需要相应权限。两端需在同一可互通网络。"
+        } else {
+            "请确认图形桌面允许输入捕获与注入，并允许设备发现与会话端口通过防火墙。"
+        };
+        div().v_flex().gap_5().child(identity).child(service).child(permissions)
+            .child(panel("恢复与排查", help, colors)
+                .child(Label::new(format!("搜不到设备时，使用 IP 地址手动添加，并核对两端显示的端口。配对比较码不一致时拒绝请求。连接中断后可在设备页重新连接。按 {} 收回键鼠控制。", release_control_shortcut(cfg!(target_os = "macos")))).text_sm().text_color(colors.muted)))
+            .into_any_element()
+    }
 }
 
 impl Render for FreeSyncWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let devices = self.devices.clone();
-        let pending_pairings = self.pending_pairings.clone();
-        let sessions = self.sessions.clone();
-        let clipboard = self.clipboard.clone();
-        let transfer_directory = self.transfer_directory.clone();
-        let file_offers = self.file_offers.clone();
-        let clipboard_offers = self.clipboard_offers.clone();
-        let layout = self.effective_layout();
-        let manual_ip = self.manual_ip.clone();
-        let manual_pairing_port = self.manual_pairing_port.clone();
-        let manual_session_port = self.manual_session_port.clone();
-        let file_path = self.file_path.clone();
-        let theme = cx.theme();
-        let colors = UiColors::from_theme(theme);
-        let background = colors.background;
-        let panel_background = colors.panel;
-        let border = colors.border;
-        let foreground = colors.foreground;
-        let muted = colors.muted;
-        let primary = colors.primary;
-        let success = colors.success;
-        let warning = colors.warning;
-        let danger = colors.danger;
-
-        let trusted_count = devices.iter().filter(|device| device.trusted).count();
-        let pending_count = pending_pairings.len();
-        let session_count = sessions.len();
-        let file_path_value = file_path.read(cx).value().to_string();
+        let colors = UiColors::from_theme(cx.theme());
+        let file_path_value = self.file_path.read(cx).value().to_string();
         self.sync_file_preview(file_path_value.trim(), cx);
-        let file_preview = self.file_preview_state.clone();
-
-        let mut file_offer_list = div().v_flex().gap_2();
-        if file_offers.is_empty() {
-            file_offer_list = file_offer_list.child(
-                Label::new("没有待粘贴的远程文件")
-                    .text_color(muted)
-                    .text_xs(),
+        let mut menu = SidebarMenu::new();
+        for page in Page::ALL {
+            let icon = match page {
+                Page::Overview => IconName::LayoutDashboard,
+                Page::Devices => IconName::Network,
+                Page::Layout => IconName::Frame,
+                Page::Clipboard => IconName::Copy,
+                Page::Settings => IconName::Settings,
+            };
+            menu = menu.child(
+                SidebarMenuItem::new(page.title())
+                    .id(format!("nav-{page:?}"))
+                    .icon(icon)
+                    .active(self.active_nav == page)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_nav = page;
+                        this.confirm_revoke = None;
+                        cx.notify();
+                    })),
             );
-        } else {
-            for offer in file_offers.iter().cloned() {
-                let offer_for_action = offer.clone();
-                let summary = offer
-                    .files
-                    .iter()
-                    .map(|file| file.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、");
-                file_offer_list = file_offer_list.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(background)
-                        .border_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_0()
-                                .child(
-                                    Label::new(format!("{} · {}", offer.device_name, summary))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    Label::new(format!("{} 个文件 · 按需传输", offer.files.len()))
-                                        .text_color(muted)
-                                        .text_xs(),
-                                ),
-                        )
-                        .child(
-                            Button::new(format!(
-                                "paste-file-offer-{}-{}",
-                                offer.session_id, offer.offer_id
-                            ))
-                            .primary()
-                            .small()
-                            .label("准备粘贴")
-                            .loading(self.loading)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.paste_file_offer(offer_for_action.clone(), cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                );
-            }
         }
-
-        let mut clipboard_offer_list = div().v_flex().gap_2();
-        if clipboard_offers.is_empty() {
-            clipboard_offer_list = clipboard_offer_list.child(
-                Label::new("没有待粘贴的远端内容")
-                    .text_color(muted)
-                    .text_xs(),
-            );
-        } else {
-            for offer in clipboard_offers.iter().cloned() {
-                let offer_for_action = offer.clone();
-                let (title, detail) = match &offer.kind {
-                    ClipboardOfferKind::Text { preview, length } => (
-                        format!("{} · 文本", offer.device_name),
-                        format!("{} 字符 · {}", length, preview.replace('\n', " ↵ ")),
-                    ),
-                    ClipboardOfferKind::Image { mime_type, size } => (
-                        format!("{} · 图片", offer.device_name),
-                        format!("{} · {}", mime_type, format_bytes(*size)),
-                    ),
-                    ClipboardOfferKind::Files { files } => (
-                        format!("{} · 文件", offer.device_name),
-                        format!(
-                            "{} 个文件 · {}",
-                            files.len(),
-                            format_bytes(files.iter().map(|file| file.size).sum())
-                        ),
-                    ),
-                };
-                clipboard_offer_list = clipboard_offer_list.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(background)
-                        .border_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_0()
-                                .child(
-                                    Label::new(title).font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                )
-                                .child(Label::new(detail).text_color(muted).text_xs()),
-                        )
-                        .child(
-                            Button::new(format!(
-                                "paste-clipboard-offer-{}-{}",
-                                offer.session_id, offer.offer_id
-                            ))
-                            .primary()
-                            .small()
-                            .label("准备粘贴")
-                            .loading(self.loading)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.paste_clipboard_offer(offer_for_action.clone(), cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                );
-            }
-        }
-
-        let active_nav = self.active_nav.clone();
-        let sidebar = Sidebar::new("app-sidebar")
+        let sidebar = Sidebar::new("main-sidebar")
             .collapsible(false)
-            .w(px(244.))
+            .w(px(216.))
             .header(
                 SidebarHeader::new().child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_3()
+                        .py_3()
                         .child(
-                            div()
-                                .size(px(34.))
-                                .rounded(px(10.))
-                                .overflow_hidden()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(self.logo_path.clone())
-                                        .size(px(34.))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                            img(self.logo_path.clone())
+                                .size(px(38.))
+                                .object_fit(ObjectFit::Contain),
                         )
                         .child(
                             div()
                                 .v_flex()
-                                .gap_0()
+                                .gap_1()
                                 .child(
                                     Label::new("FreeSync")
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                                 )
-                                .child(Label::new("设备协同").text_color(muted).text_xs()),
+                                .child(
+                                    Label::new("跨设备，自然衔接")
+                                        .text_xs()
+                                        .text_color(colors.muted),
+                                ),
                         ),
                 ),
             )
-            .child(
-                SidebarGroup::new("工作区").child(
-                    SidebarMenu::new().children([
-                        SidebarMenuItem::new("屏幕布局")
-                            .id("nav-layout")
-                            .icon(IconName::LayoutDashboard)
-                            .active(active_nav == "屏幕布局")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_nav = "屏幕布局".to_owned();
-                                cx.notify();
-                            })),
-                        SidebarMenuItem::new("设备")
-                            .id("nav-devices")
-                            .icon(IconName::Network)
-                            .active(active_nav == "设备")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_nav = "设备".to_owned();
-                                cx.notify();
-                            })),
-                        SidebarMenuItem::new("剪贴板")
-                            .id("nav-clipboard")
-                            .icon(IconName::Copy)
-                            .active(active_nav == "剪贴板")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_nav = "剪贴板".to_owned();
-                                cx.notify();
-                            })),
-                        SidebarMenuItem::new("文件传输")
-                            .id("nav-files")
-                            .icon(IconName::Folder)
-                            .active(active_nav == "文件")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_nav = "文件".to_owned();
-                                cx.notify();
-                            })),
-                    ]),
-                ),
-            )
-            .child(
-                SidebarGroup::new("应用").child(
-                    SidebarMenu::new().child(
-                        SidebarMenuItem::new("设置")
-                            .id("nav-settings")
-                            .icon(IconName::Settings)
-                            .active(active_nav == "设置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_nav = "设置".to_owned();
-                                this.notice = "运行状态已同步".to_owned();
-                                cx.notify();
-                            })),
-                    ),
-                ),
-            )
+            .child(SidebarGroup::new("工作空间").child(menu))
             .footer(
                 SidebarFooter::new().child(
                     div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size(px(8.)).rounded_full().bg(if self.daemon_online {
-                            success
-                        } else {
-                            warning
-                        }))
+                        .v_flex()
+                        .gap_3()
+                        .p_2()
                         .child(
                             div()
-                                .v_flex()
-                                .gap_0()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(7.)).rounded_full().bg(
+                                    if self.daemon_online {
+                                        colors.success
+                                    } else {
+                                        colors.warning
+                                    },
+                                ))
                                 .child(
-                                    Label::new(if self.daemon_online {
+                                    Label::new(if self.loading {
+                                        "正在同步…"
+                                    } else if self.daemon_online {
                                         "后台服务在线"
                                     } else {
                                         "后台服务离线"
                                     })
                                     .text_xs(),
-                                )
-                                .child(Label::new(self.notice.clone()).text_color(muted).text_xs()),
+                                ),
+                        )
+                        .child(Label::new(self.device_name.clone()).text_sm())
+                        .child(
+                            Label::new(format!("{} 台设备已连接", self.sessions.len()))
+                                .text_xs()
+                                .text_color(colors.muted),
                         ),
                 ),
             );
-
-        let mut topology = div()
-            .h_flex()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .flex_wrap();
-        topology = topology.child(device_card(
-            self.device_name.clone(),
-            "当前控制端 · 键盘、鼠标、剪贴板",
-            "本机服务".to_owned(),
-            true,
-            true,
-            Vec::new(),
-            &colors,
-        ));
-        if devices.is_empty() {
-            topology = topology
-                .child(Icon::new(IconName::ArrowRight).size_5().text_color(muted))
-                .child(
-                    div()
-                        .w(px(232.))
-                        .min_h(px(156.))
-                        .p_4()
-                        .v_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(border)
-                        .child(Icon::new(IconName::Plus).size_5().text_color(primary))
-                        .child(Label::new("添加另一台设备").text_color(muted))
-                        .child(Label::new("从下方输入 IP 地址").text_color(muted).text_xs()),
-                );
-        } else {
-            for device in devices.iter().cloned() {
-                let device_id = device.device_id.clone();
-                let connected = sessions
-                    .iter()
-                    .any(|session| session.device_id == device.device_id);
-                let actions = if device.trusted {
-                    let mut buttons = Vec::new();
-                    if !connected {
-                        let connect_id = device.device_id.clone();
-                        buttons.push(
-                            Button::new(format!("connect-{}", device.device_id))
-                                .label("连接")
-                                .primary()
-                                .small()
-                                .loading(self.loading)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.connect_device(connect_id.clone(), cx);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    let revoke_id = device.device_id.clone();
-                    let confirming =
-                        self.confirm_revoke.as_deref() == Some(device.device_id.as_str());
-                    buttons.push(
-                        Button::new(format!("revoke-{}", device.device_id))
-                            .label(if confirming {
-                                "确认撤销"
-                            } else {
-                                "撤销信任"
-                            })
-                            .text()
-                            .small()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_revoke_device(revoke_id.clone(), cx);
-                                cx.notify();
-                            })),
-                    );
-                    buttons
-                } else {
-                    vec![
-                        Button::new(format!("pair-{}", device.device_id))
-                            .label("发起配对")
-                            .primary()
-                            .small()
-                            .loading(self.loading)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_pairing(device_id.clone(), cx);
-                                cx.notify();
-                            })),
-                    ]
-                };
-                topology = topology
-                    .child(Icon::new(IconName::ArrowRight).size_5().text_color(muted))
-                    .child(device_card(
-                        device.device_name,
-                        if connected {
-                            "已连接"
-                        } else {
-                            "局域网设备"
-                        },
-                        format!("{}:{}", device.addresses.join(", "), device.port),
-                        false,
-                        device.trusted,
-                        actions,
-                        &colors,
-                    ));
-            }
-        }
-
-        let mut layout_controls = div().v_flex().gap_2();
-        if layout.devices.len() < 2 {
-            layout_controls = layout_controls.child(
-                Label::new("添加并信任设备后，可在这里调整屏幕相对位置")
-                    .text_color(muted)
-                    .text_xs(),
-            );
-        } else {
-            for layout_device in layout
-                .devices
-                .iter()
-                .filter(|d| d.device_id != self.device_id)
-            {
-                let device_name = devices
-                    .iter()
-                    .find(|device| device.device_id == layout_device.device_id)
-                    .map(|device| device.device_name.clone())
-                    .or_else(|| {
-                        sessions
-                            .iter()
-                            .find(|session| session.device_id == layout_device.device_id)
-                            .map(|session| session.device_name.clone())
-                    })
-                    .or_else(|| {
-                        (layout_device.device_id == self.device_id)
-                            .then(|| self.device_name.clone())
-                    })
-                    .unwrap_or_else(|| layout_device.device_id.clone());
-                let left_id = layout_device.device_id.clone();
-                let right_id = layout_device.device_id.clone();
-                let disable_id = layout_device.device_id.clone();
-                layout_controls = layout_controls.child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(panel_background)
-                        .border_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_0()
-                                .child(
-                                    Label::new(device_name)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    Label::new(format!(
-                                        "位置 {}, {} · {}×{}{}",
-                                        layout_device.x,
-                                        layout_device.y,
-                                        layout_device.width,
-                                        layout_device.height,
-                                        if layout_device.enabled {
-                                            ""
-                                        } else {
-                                            " · 已停用"
-                                        }
-                                    ))
-                                    .text_color(muted)
-                                    .text_xs(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(format!(
-                                        "layout-disable-{}",
-                                        layout_device.device_id
-                                    ))
-                                    .text()
-                                    .small()
-                                    .label("停用")
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.move_layout_device(disable_id.clone(), 0, cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    Button::new(format!("layout-left-{}", layout_device.device_id))
-                                        .text()
-                                        .small()
-                                        .label("放在左侧")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.move_layout_device(left_id.clone(), -1, cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!(
-                                        "layout-right-{}",
-                                        layout_device.device_id
-                                    ))
-                                    .text()
-                                    .small()
-                                    .label("放在右侧")
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.move_layout_device(right_id.clone(), 1, cx);
-                                            cx.notify();
-                                        },
-                                    )),
-                                ),
-                        ),
-                );
-            }
-        }
-
-        let layout_panel = div()
-            .flex_1()
-            .min_h(px(360.))
-            .p_5()
-            .v_flex()
-            .gap_4()
-            .rounded(px(14.))
-            .bg(panel_background)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Frame).size_4().text_color(primary))
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_0()
-                                    .child(
-                                        Label::new(if active_nav == "设备" {
-                                            "设备管理"
-                                        } else {
-                                            "屏幕布局"
-                                        })
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                    )
-                                    .child(Label::new("设备关系预览").text_color(muted).text_xs()),
-                            ),
-                    )
-                    .child(Tag::info().small().child(if devices.is_empty() {
-                        "等待设备"
-                    } else {
-                        "局域网已连接"
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .v_flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_4()
-                    .rounded(px(10.))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .child(topology),
-            );
-        let layout_panel = layout_panel.child(
-            div()
-                .v_flex()
-                .gap_2()
-                .child(
-                    Label::new("屏幕相对位置")
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_sm(),
-                )
-                .child(layout_controls),
-        );
-
-        let mut pending_list = div().v_flex().gap_2();
-        if pending_pairings.is_empty() {
-            pending_list = pending_list.child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::CircleCheck)
-                            .size_4()
-                            .text_color(success),
-                    )
-                    .child(
-                        Label::new("没有待处理的配对请求")
-                            .text_color(muted)
-                            .text_xs(),
-                    ),
-            );
-        }
-        for pairing in pending_pairings {
-            let approve_id = pairing.session_id.clone();
-            let reject_id = pairing.session_id.clone();
-            pending_list = pending_list.child(
-                div()
-                    .p_3()
-                    .v_flex()
-                    .gap_2()
-                    .rounded(px(10.))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Label::new(pairing.device_name)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Tag::warning()
-                                    .small()
-                                    .child(format!("比较码 {}", pairing.comparison_code)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(format!("approve-{}", pairing.session_id))
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Check)
-                                    .label("批准")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide_pairing(approve_id.clone(), true, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("reject-{}", pairing.session_id))
-                                    .text()
-                                    .small()
-                                    .icon(IconName::CircleX)
-                                    .label("拒绝")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide_pairing(reject_id.clone(), false, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
-        let mut session_list = div().v_flex().gap_2();
-        if sessions.is_empty() {
-            session_list = session_list.child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::Network).size_4().text_color(muted))
-                    .child(Label::new("当前没有认证会话").text_color(muted).text_xs()),
-            );
-        }
-        for session in sessions {
-            session_list = session_list.child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Network).size_4().text_color(primary))
-                            .child(Label::new(session.device_name)),
-                    )
-                    .child(Tag::success().small().child(session.state)),
-            );
-        }
-
-        let bottom_panels = div()
-            .h_flex()
-            .gap_4()
-            .flex_wrap()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(280.))
-                    .p_5()
-                    .v_flex()
-                    .gap_3()
-                    .rounded(px(14.))
-                    .bg(panel_background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(IconName::CircleCheck)
-                                            .size_4()
-                                            .text_color(warning),
-                                    )
-                                    .child(
-                                        Label::new("待确认的配对")
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                    ),
-                            )
-                            .child(
-                                Tag::warning()
-                                    .small()
-                                    .child(format!("{} 项", pending_count)),
-                            ),
-                    )
-                    .child(pending_list),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(280.))
-                    .p_5()
-                    .v_flex()
-                    .gap_3()
-                    .rounded(px(14.))
-                    .bg(panel_background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(IconName::Network).size_4().text_color(success),
-                                    )
-                                    .child(
-                                        Label::new("认证会话")
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                    ),
-                            )
-                            .child(
-                                Tag::success()
-                                    .small()
-                                    .child(format!("{} 项", session_count)),
-                            ),
-                    )
-                    .child(session_list),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(300.))
-                    .p_5()
-                    .v_flex()
-                    .gap_3()
-                    .rounded(px(14.))
-                    .bg(panel_background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Plus).size_4().text_color(primary))
-                            .child(
-                                Label::new("手动连接设备")
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(
-                        Label::new("输入对端 IP，跳过局域网发现")
-                            .text_color(muted)
-                            .text_xs(),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap_2()
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&self.manual_ip)
-                                        .small()
-                                        .prefix(Icon::new(IconName::Network))
-                                        .aria_label("目标设备 IP"),
-                                ),
-                            )
-                            .child(
-                                div().w(px(104.)).child(
-                                    Input::new(&self.manual_pairing_port)
-                                        .small()
-                                        .aria_label("配对端口"),
-                                ),
-                            )
-                            .child(
-                                div().w(px(104.)).child(
-                                    Input::new(&self.manual_session_port)
-                                        .small()
-                                        .aria_label("会话端口"),
-                                ),
-                            )
-                            .child(
-                                Button::new("add-manual-device")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加")
-                                    .loading(self.loading)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let address = manual_ip.read(cx).value().to_string();
-                                        let pairing_port =
-                                            manual_pairing_port.read(cx).value().to_string();
-                                        let session_port =
-                                            manual_session_port.read(cx).value().to_string();
-                                        this.add_manual_device(
-                                            address,
-                                            pairing_port,
-                                            session_port,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        Label::new("可按对端服务配置端口，默认 24800 / 24801")
-                            .text_color(muted)
-                            .text_xs(),
-                    ),
-            );
-
-        let clipboard_summary = match clipboard {
-            Some(ClipboardData::Text(text)) if text.is_empty() => {
-                ("文本剪贴板", "当前为空".to_owned(), "没有可同步的内容")
-            }
-            Some(ClipboardData::Text(text)) => {
-                let preview: String = text.chars().take(180).collect();
-                ("文本剪贴板", preview, "内容仅在认证设备之间传输")
-            }
-            Some(ClipboardData::Image { mime_type, data }) => (
-                "图片剪贴板",
-                format!("{} · {} KB", mime_type, data.len() / 1024),
-                "图片同步通道已准备",
-            ),
-            Some(ClipboardData::ImageReference { mime_type, size }) => (
-                "图片剪贴板",
-                format!("{} · {} KB", mime_type, size / 1024),
-                "图片已落盘引用，粘贴时按需传输",
-            ),
-            Some(ClipboardData::Files { files }) => (
-                "文件剪贴板",
-                format!("{} 个文件", files.len()),
-                "文件只会在按需粘贴时传输",
-            ),
-            None => (
-                "本机剪贴板",
-                "暂无内容".to_owned(),
-                "读取系统剪贴板后会显示在这里",
-            ),
+        let main_stage = match self.active_nav {
+            Page::Overview => self.overview_page(&colors, cx),
+            Page::Devices => self.devices_page(&colors, cx),
+            Page::Layout => self.layout_page(&colors, cx),
+            Page::Clipboard => self.clipboard_page(&colors, cx),
+            Page::Settings => self.settings_page(&colors, cx),
         };
-        let clipboard_panel = div()
+        let mut content = div()
+            .id(format!("page-{:?}", self.active_nav))
             .flex_1()
-            .min_h(px(360.))
-            .p_5()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .overflow_y_scrollbar()
+            .p_6()
             .v_flex()
-            .gap_4()
-            .rounded(px(14.))
-            .bg(panel_background)
-            .border_1()
-            .border_color(border)
+            .gap_5()
             .child(
                 div()
                     .h_flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Copy).size_4().text_color(primary))
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_0()
-                                    .child(
-                                        Label::new("剪贴板中心")
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                                    )
-                                    .child(
-                                        Label::new("查看本机内容与同步状态")
-                                            .text_color(muted)
-                                            .text_xs(),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        Button::new("clear-clipboard")
-                            .text()
-                            .small()
-                            .label("清空本机")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_clipboard(cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .v_flex()
-                    .gap_3()
-                    .p_5()
-                    .rounded(px(12.))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Tag::info().small().child(clipboard_summary.0))
-                            .child(Label::new(clipboard_summary.2).text_color(muted).text_xs()),
-                    )
-                    .child(
-                        Label::new(clipboard_summary.1)
-                            .text_color(foreground)
-                            .text_sm(),
-                    )
-                    .child(
-                        Label::new("刷新工作台即可重新读取系统剪贴板")
-                            .text_color(muted)
-                            .text_xs(),
-                    ),
-            );
-        let clipboard_panel = clipboard_panel.child(
-            div()
-                .p_5()
-                .v_flex()
-                .gap_3()
-                .rounded(px(12.))
-                .bg(background)
-                .border_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(Label::new("远端剪贴板").font_weight(gpui_kit::FontWeight::SEMIBOLD))
-                        .child(Tag::info().small().child("粘贴时才传输")),
-                )
-                .child(clipboard_offer_list),
-        );
-
-        let files_panel = div()
-            .flex_1()
-            .min_h(px(360.))
-            .p_5()
-            .v_flex()
-            .gap_4()
-            .rounded(px(14.))
-            .bg(panel_background)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::Folder).size_4().text_color(primary))
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap_4()
                     .child(
                         div()
                             .v_flex()
-                            .gap_0()
+                            .flex_1()
+                            .min_w(px(280.))
+                            .gap_2()
                             .child(
-                                Label::new("文件传输").font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            )
-                            .child(Label::new("接收文件的本机目录").text_color(muted).text_xs()),
-                    ),
-            )
-            .child(
-                div()
-                    .p_5()
-                    .v_flex()
-                    .gap_2()
-                    .rounded(px(12.))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .child(Label::new("FreeSync 文件夹").text_color(muted).text_xs())
-                    .child(
-                        Label::new(transfer_directory)
-                            .text_color(foreground)
-                            .text_sm(),
-                    )
-                    .child(
-                        Label::new("接收完成后，文件会保存在这个目录")
-                            .text_color(muted)
-                            .text_xs(),
-                    ),
-            )
-            .child(
-                div()
-                    .p_5()
-                    .v_flex()
-                    .gap_3()
-                    .rounded(px(12.))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Label::new("发送前预览")
+                                Label::new(self.active_nav.title())
+                                    .text_lg()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD),
                             )
-                            .child(Tag::info().small().child("点击发送后才开始传输")),
-                    )
-                    .child(
-                        Input::new(&file_path)
-                            .small()
-                            .prefix(Icon::new(IconName::Folder))
-                            .aria_label("要发送的文件路径"),
-                    )
-                    .child(if let Some(preview) = file_preview {
-                        let (title, detail) = match preview {
-                            Ok((name, size)) => {
-                                (name, format!("{} · 磁盘流式传输", format_bytes(size)))
-                            }
-                            Err(message) => (message, "请检查路径".to_owned()),
-                        };
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
                             .child(
-                                div()
-                                    .v_flex()
-                                    .gap_0()
-                                    .child(Label::new(title).text_color(foreground))
-                                    .child(Label::new(detail).text_color(muted).text_xs()),
-                            )
-                            .child(
-                                Button::new("send-file")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::ArrowRight)
-                                    .label("发送")
-                                    .loading(self.loading)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_file(file_path_value.clone(), cx);
-                                        cx.notify();
-                                    })),
-                            )
-                    } else {
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                Label::new("输入路径后会显示文件名和大小")
-                                    .text_color(muted)
-                                    .text_xs(),
-                            )
-                            .child(
-                                Button::new("send-file-empty")
-                                    .text()
-                                    .small()
-                                    .label("发送")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_file(file_path_value.clone(), cx);
-                                        cx.notify();
-                                    })),
-                            )
-                    }),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::CircleCheck)
-                            .size_4()
-                            .text_color(success),
-                    )
-                    .child(
-                        Label::new("文件通道已接入后台服务")
-                            .text_color(muted)
-                            .text_xs(),
-                    ),
-            );
-        let files_panel = files_panel.child(
-            div()
-                .p_5()
-                .v_flex()
-                .gap_3()
-                .rounded(px(12.))
-                .bg(background)
-                .border_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            Label::new("远程文件剪贴板")
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                        )
-                        .child(Tag::info().small().child("粘贴时才传输")),
-                )
-                .child(file_offer_list),
-        );
-
-        let settings_identity = div()
-            .flex_1()
-            .min_w(px(320.))
-            .p_4()
-            .v_flex()
-            .gap_3()
-            .rounded(px(12.))
-            .bg(background)
-            .border_1()
-            .border_color(border)
-            .shadow_sm()
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Cpu).size_4().text_color(primary))
-                            .child(
-                                Label::new("本机身份").font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                                Label::new(self.active_nav.description())
+                                    .text_sm()
+                                    .text_color(colors.muted),
                             ),
                     )
-                    .child(Tag::info().small().child("当前设备")),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1()
-                    .child(Label::new(self.device_name.clone()).text_color(foreground))
                     .child(
-                        Label::new(format!("设备 ID · {}", self.device_id))
-                            .text_color(muted)
-                            .text_xs(),
+                        div()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("toggle-sharing")
+                                    .label(
+                                        if self
+                                            .runtime
+                                            .as_ref()
+                                            .is_some_and(|runtime| runtime.sharing_paused)
+                                        {
+                                            "恢复共享"
+                                        } else {
+                                            "暂停共享"
+                                        },
+                                    )
+                                    .secondary()
+                                    .small()
+                                    .disabled(
+                                        self.loading
+                                            || !self.daemon_online
+                                            || self.runtime.is_none(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(runtime) = &this.runtime {
+                                            this.set_sharing_paused(!runtime.sharing_paused, cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("refresh")
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .secondary()
+                                    .small()
+                                    .loading(self.loading)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_async(cx, Some("状态已刷新".into()));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
-            )
-            .child(
+            );
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.sharing_paused)
+        {
+            content = content.child(panel("跨设备共享已暂停", "键鼠控制、剪贴板与文件共享已暂停，已配对设备与屏幕布局会保留。点击右上方“恢复共享”继续使用。", &colors));
+        }
+        if !self.daemon_online {
+            content = content.child(
+                panel(
+                    if self.loading {
+                        "正在连接后台服务"
+                    } else {
+                        "后台服务未连接"
+                    },
+                    "设备发现、剪贴板与键鼠协同需要后台服务保持运行。启动后会自动恢复状态。",
+                    &colors,
+                )
+                .child(
+                    Button::new("recover-daemon")
+                        .label("启动后台服务")
+                        .primary()
+                        .disabled(self.loading)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = "正在启动后台服务…".into();
+                            this.refresh_snapshot(cx, Some("后台服务状态已更新".into()), true);
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        if let Some(error) = &self.error {
+            content = content.child(
+                Alert::error("state-error", error.clone())
+                    .title("状态读取遇到问题")
+                    .small(),
+            );
+        }
+        if let Some(error) = &self.watch_error {
+            content = content.child(
+                Alert::error("watch-error", error.clone())
+                    .title("无法读取部分后台状态")
+                    .small(),
+            );
+        }
+        if !self.notice.is_empty() {
+            content = content.child(
                 div()
                     .h_flex()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .p_3()
                     .rounded(px(10.))
-                    .bg(panel_background)
-                    .child(Label::new("连接状态").text_color(muted).text_xs())
-                    .child(if self.daemon_online {
-                        Tag::success().small().child("后台在线")
-                    } else {
-                        Tag::danger().small().child("后台离线")
-                    }),
-            );
-
-        let settings_security = div()
-            .flex_1()
-            .min_w(px(320.))
-            .p_4()
-            .v_flex()
-            .gap_3()
-            .rounded(px(12.))
-            .bg(background)
-            .border_1()
-            .border_color(border)
-            .shadow_sm()
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::CircleCheck)
-                                    .size_4()
-                                    .text_color(success),
-                            )
-                            .child(
-                                Label::new("连接与权限")
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(Tag::success().small().child("已启用")),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(Label::new("配对端口").text_color(muted).text_xs())
-                            .child(
-                                Label::new(DEFAULT_PAIRING_PORT.to_string()).text_color(foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(Label::new("会话端口").text_color(muted).text_xs())
-                            .child(
-                                Label::new(DEFAULT_SESSION_PORT.to_string()).text_color(foreground),
-                            ),
-                    )
-                    .child(
-                        Label::new(
-                            "已接入 macOS 键盘、鼠标注入能力。首次使用前请授予辅助功能权限。",
-                        )
-                        .text_color(muted)
-                        .text_xs(),
-                    ),
-            );
-
-        let settings_panel = div()
-            .flex_1()
-            .min_h(px(360.))
-            .p_5()
-            .v_flex()
-            .gap_4()
-            .rounded(px(14.))
-            .bg(panel_background)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Settings).size_4().text_color(primary))
-                            .child(
-                                Label::new("运行设置").font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(Tag::info().small().child("只读信息")),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_4()
-                    .flex_wrap()
-                    .child(settings_identity)
-                    .child(settings_security),
-            );
-
-        let device_management = div()
-            .flex_1()
-            .min_h(px(360.))
-            .p_5()
-            .v_flex()
-            .gap_4()
-            .rounded(px(14.))
-            .bg(panel_background)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::Network).size_4().text_color(primary))
-                            .child(
-                                Label::new("设备管理").font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                            ),
-                    )
-                    .child(
-                        Tag::info()
-                            .small()
-                            .child(format!("{} 台设备", devices.len())),
-                    ),
-            )
-            .child(if devices.is_empty() {
-                div()
-                    .flex_1()
-                    .min_h(px(240.))
-                    .v_flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .rounded(px(12.))
-                    .bg(background)
+                    .bg(colors.panel)
                     .border_1()
-                    .border_color(border)
-                    .child(Icon::new(IconName::Network).size(px(34.)).text_color(muted))
+                    .border_color(if self.notice_error {
+                        colors.danger
+                    } else {
+                        colors.border
+                    })
                     .child(
-                        Label::new("还没有发现其他设备")
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                        Label::new(self.notice.clone())
+                            .min_w(px(0.))
+                            .text_sm()
+                            .text_color(if self.notice_error {
+                                colors.danger
+                            } else {
+                                colors.foreground
+                            })
+                            .flex_1(),
                     )
                     .child(
-                        Label::new("确认对端已启动 FreeSync，或使用下方 IP 地址手动添加")
-                            .text_color(muted)
-                            .text_xs(),
-                    )
-            } else {
+                        Button::new("dismiss-notice")
+                            .label("知道了")
+                            .text()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice.clear();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if !self.pending_pairings.is_empty() && self.active_nav != Page::Devices {
+            content = content.child(
                 div()
                     .h_flex()
+                    .justify_between()
+                    .items_center()
                     .gap_3()
-                    .flex_wrap()
-                    .children(devices.iter().cloned().map(|device| {
-                        let device_id = device.device_id.clone();
-                        let connected = self
-                            .sessions
-                            .iter()
-                            .any(|session| session.device_id == device.device_id);
-                        let actions = if device.trusted {
-                            let mut buttons = Vec::new();
-                            if !connected {
-                                let connect_id = device.device_id.clone();
-                                buttons.push(
-                                    Button::new(format!("manage-connect-{}", device.device_id))
-                                        .label("连接")
-                                        .primary()
-                                        .small()
-                                        .loading(self.loading)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.connect_device(connect_id.clone(), cx);
-                                            cx.notify();
-                                        })),
-                                );
-                            }
-                            let revoke_id = device.device_id.clone();
-                            let confirming =
-                                self.confirm_revoke.as_deref() == Some(device.device_id.as_str());
-                            buttons.push(
-                                Button::new(format!("manage-revoke-{}", device.device_id))
-                                    .label(if confirming {
-                                        "确认撤销"
-                                    } else {
-                                        "撤销信任"
-                                    })
-                                    .text()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_revoke_device(revoke_id.clone(), cx);
-                                        cx.notify();
-                                    })),
-                            );
-                            buttons
-                        } else {
-                            vec![
-                                Button::new(format!("manage-pair-{}", device.device_id))
-                                    .label("发起配对")
-                                    .primary()
-                                    .small()
-                                    .loading(self.loading)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_pairing(device_id.clone(), cx);
-                                        cx.notify();
-                                    })),
-                            ]
-                        };
-                        device_card(
-                            device.device_name,
-                            if connected {
-                                "已连接 · 会话活跃"
-                            } else {
-                                "设备指纹已由后台校验"
-                            },
-                            format!("{}:{}", device.addresses.join(", "), device.port),
-                            false,
-                            device.trusted,
-                            actions,
-                            &colors,
-                        )
-                    }))
-            });
-
-        let error_banner = if let Some(error) = self.error.clone() {
-            Alert::error("sync-error", error)
-                .title("无法同步设备状态")
-                .small()
-                .into_any_element()
-        } else {
-            div().h(px(0.)).into_any_element()
-        };
-
-        let main_stage = match active_nav.as_str() {
-            "设备" => device_management.into_any_element(),
-            "剪贴板" => clipboard_panel.into_any_element(),
-            "文件" => files_panel.into_any_element(),
-            "设置" => settings_panel.into_any_element(),
-            _ => layout_panel.into_any_element(),
-        };
-        let page_description = match active_nav.as_str() {
-            "屏幕布局" => "把设备关系整理清楚，跨设备切换会更稳定",
-            "设备" => "管理已发现、已信任和待配对的设备",
-            "剪贴板" => "统一管理文本、图片和文件剪贴板",
-            "文件" => "预览远端文件，粘贴时按需传输",
-            "设置" => "查看本机身份、服务端口与系统权限",
-            _ => "FreeSync 设备协同工作台",
-        };
-        let show_stats = active_nav == "屏幕布局" || active_nav == "设备";
-
+                    .p_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.warning)
+                    .child(
+                        Label::new(format!(
+                            "有 {} 个配对请求需要核对比较码",
+                            self.pending_pairings.len()
+                        ))
+                        .text_sm(),
+                    )
+                    .child(self.navigate_button(
+                        "review-pairings",
+                        "查看并确认",
+                        Page::Devices,
+                        cx,
+                    )),
+            );
+        }
         div()
             .size_full()
             .h_flex()
-            .bg(background)
-            .text_color(foreground)
+            .bg(colors.background)
+            .text_color(colors.foreground)
             .child(sidebar)
             .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .overflow_y_scrollbar()
-                    .p_6()
-                    .v_flex()
-                    .gap_5()
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_start()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .gap_1()
-                                    .child(
-                                        Label::new(self.active_nav.clone())
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_lg(),
-                                    )
-                                    .child(
-                                        Label::new(page_description).text_color(muted).text_xs(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .p_2()
-                                    .rounded(px(10.))
-                                    .bg(panel_background)
-                                    .border_1()
-                                    .border_color(border)
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().size(px(8.)).rounded_full().bg(
-                                                if self.daemon_online { success } else { danger },
-                                            ))
-                                            .child(
-                                                Label::new(if self.loading {
-                                                    "正在同步…".to_owned()
-                                                } else {
-                                                    self.daemon_status.clone()
-                                                })
-                                                .text_color(if self.daemon_online {
-                                                    success
-                                                } else {
-                                                    warning
-                                                })
-                                                .text_xs(),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("refresh")
-                                            .secondary()
-                                            .small()
-                                            .icon(IconName::RefreshCw)
-                                            .label("刷新")
-                                            .loading(self.loading)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.refresh_async(
-                                                    cx,
-                                                    Some("设备列表已刷新".to_owned()),
-                                                );
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(error_banner)
-                    .when(show_stats, |this| {
-                        this.child(
-                            div()
-                                .h_flex()
-                                .gap_3()
-                                .flex_wrap()
-                                .child(stat_card(
-                                    IconName::Network,
-                                    "已发现设备",
-                                    devices.len().to_string(),
-                                    "局域网",
-                                    primary,
-                                    &colors,
-                                ))
-                                .child(stat_card(
-                                    IconName::CircleCheck,
-                                    "已信任设备",
-                                    trusted_count.to_string(),
-                                    "安全配对",
-                                    success,
-                                    &colors,
-                                ))
-                                .child(stat_card(
-                                    IconName::TriangleAlert,
-                                    "待处理请求",
-                                    pending_count.to_string(),
-                                    "需要确认",
-                                    warning,
-                                    &colors,
-                                ))
-                                .child(stat_card(
-                                    IconName::Network,
-                                    "认证会话",
-                                    session_count.to_string(),
-                                    "当前连接",
-                                    success,
-                                    &colors,
-                                )),
-                        )
-                    })
-                    .child(main_stage)
-                    .when(
-                        active_nav == "屏幕布局" || active_nav == "设备",
-                        |this| this.child(bottom_panels),
-                    ),
+                content.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_shrink_0()
+                        .child(main_stage),
+                ),
             )
     }
 }

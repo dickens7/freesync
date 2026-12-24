@@ -1902,6 +1902,7 @@ name = "freesync-core"
 version = "0.1.0"
 dependencies = [
  "freesync-platform",
+ "freesync-protocol",
 ]
 
 [[package]]
@@ -1940,6 +1941,7 @@ name = "freesync-ipc"
 version = "0.1.0"
 dependencies = [
  "freesync-protocol",
+ "libc",
  "serde",
  "serde_json",
 ]

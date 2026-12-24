@@ -91,6 +91,7 @@ pub struct SessionPeer {
     pub device_name: String,
     pub public_key: [u8; 32],
     pub binary_file_chunks: bool,
+    pub supports_scroll: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,6 +106,8 @@ enum SessionMessage {
         client_nonce: [u8; 32],
         #[serde(default)]
         binary_file_chunks: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_scroll: bool,
     },
     Challenge {
         protocol_version: u32,
@@ -115,6 +118,8 @@ enum SessionMessage {
         server_nonce: [u8; 32],
         #[serde(default)]
         binary_file_chunks: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_scroll: bool,
         signature: Vec<u8>,
     },
     Confirm {
@@ -130,10 +135,15 @@ enum SessionMessage {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionTranscript {
     protocol_version: u32,
     binary_file_chunks: bool,
+    supports_scroll: bool,
     session_id: String,
     initiator_device_id: String,
     responder_device_id: String,
@@ -161,6 +171,11 @@ impl SessionTranscript {
         payload.extend_from_slice(&self.responder_public_key);
         payload.extend_from_slice(&self.client_nonce);
         payload.extend_from_slice(&self.server_nonce);
+        // Keep the exact v5 transcript when either endpoint lacks scrolling.
+        // An enabled extension is included in every handshake proof.
+        if self.supports_scroll {
+            payload.extend_from_slice(b"\0scroll-v1");
+        }
         payload
     }
 }
@@ -285,7 +300,7 @@ pub async fn accept_with_config(
 ) -> Result<Session, SessionError> {
     timeout(
         SESSION_HANDSHAKE_TIMEOUT,
-        accept_inner(stream, identity, device_name, trust_store, config),
+        accept_inner(stream, identity, device_name, trust_store, config, true),
     )
     .await
     .map_err(|_| SessionError::Protocol("session accept handshake timed out".to_owned()))?
@@ -297,6 +312,7 @@ async fn accept_inner(
     device_name: &str,
     trust_store: &TrustStore,
     config: Arc<ServerConfig>,
+    local_scroll_support: bool,
 ) -> Result<Session, SessionError> {
     stream.set_nodelay(true)?;
     let acceptor = TlsAcceptor::from(config);
@@ -309,6 +325,7 @@ async fn accept_inner(
         peer_public_key,
         client_nonce,
         binary_file_chunks,
+        supports_scroll,
     ) = match hello {
         SessionMessage::Hello {
             protocol_version,
@@ -318,6 +335,7 @@ async fn accept_inner(
             public_key,
             client_nonce,
             binary_file_chunks,
+            supports_scroll,
         } if protocol_version == SESSION_PROTOCOL_VERSION
             && !session_id.trim().is_empty()
             && session_id.len() <= 128
@@ -332,6 +350,7 @@ async fn accept_inner(
                 public_key,
                 client_nonce,
                 binary_file_chunks,
+                supports_scroll,
             )
         }
         SessionMessage::Hello { .. } => {
@@ -356,11 +375,13 @@ async fn accept_inner(
         }
     };
 
+    let supports_scroll = supports_scroll && local_scroll_support;
     let mut server_nonce = [0_u8; 32];
     fill(&mut server_nonce)?;
     let transcript = SessionTranscript {
         protocol_version: SESSION_PROTOCOL_VERSION,
         binary_file_chunks,
+        supports_scroll,
         session_id: session_id.clone(),
         initiator_device_id: peer_device_id.clone(),
         responder_device_id: identity.device_id(),
@@ -379,6 +400,7 @@ async fn accept_inner(
             public_key: identity.public_key(),
             server_nonce,
             binary_file_chunks,
+            supports_scroll,
             signature: identity
                 .sign(&transcript.signing_payload(b"challenge"))
                 .to_vec(),
@@ -429,6 +451,7 @@ async fn accept_inner(
             device_name: peer_device_name,
             public_key: peer_public_key,
             binary_file_chunks,
+            supports_scroll,
         },
     ))
 }
@@ -442,7 +465,14 @@ pub async fn connect(
 ) -> Result<Session, SessionError> {
     timeout(
         SESSION_HANDSHAKE_TIMEOUT,
-        connect_inner(address, identity, device_name, expected_peer, trust_store),
+        connect_inner(
+            address,
+            identity,
+            device_name,
+            expected_peer,
+            trust_store,
+            true,
+        ),
     )
     .await
     .map_err(|_| SessionError::Protocol("session connect handshake timed out".to_owned()))?
@@ -454,6 +484,7 @@ async fn connect_inner(
     device_name: &str,
     expected_peer: &TrustedDevice,
     trust_store: &TrustStore,
+    supports_scroll: bool,
 ) -> Result<Session, SessionError> {
     if !is_valid_public_key(&expected_peer.public_key)
         || !trust_store.is_trusted(&expected_peer.device_id, &expected_peer.public_key)?
@@ -479,11 +510,12 @@ async fn connect_inner(
             public_key: identity.public_key(),
             client_nonce,
             binary_file_chunks: true,
+            supports_scroll,
         },
     )
     .await?;
 
-    let (peer_device_name, peer_public_key, transcript, binary_file_chunks) =
+    let (peer_device_name, peer_public_key, transcript, binary_file_chunks, negotiated_scroll) =
         match read_message(&mut stream).await? {
             SessionMessage::Challenge {
                 protocol_version,
@@ -493,15 +525,18 @@ async fn connect_inner(
                 public_key,
                 server_nonce,
                 binary_file_chunks,
+                supports_scroll: peer_scroll,
                 signature,
             } if protocol_version == SESSION_PROTOCOL_VERSION
                 && received_session == session_id
                 && device_id == expected_peer.device_id
-                && public_key == expected_peer.public_key =>
+                && public_key == expected_peer.public_key
+                && (!peer_scroll || supports_scroll) =>
             {
                 let transcript = SessionTranscript {
                     protocol_version,
                     binary_file_chunks,
+                    supports_scroll: peer_scroll,
                     session_id: session_id.clone(),
                     initiator_device_id: identity.device_id(),
                     responder_device_id: device_id,
@@ -517,7 +552,13 @@ async fn connect_inner(
                 ) {
                     return Err(SessionError::IdentityVerification);
                 }
-                (peer_device_name, public_key, transcript, binary_file_chunks)
+                (
+                    peer_device_name,
+                    public_key,
+                    transcript,
+                    binary_file_chunks,
+                    peer_scroll,
+                )
             }
             SessionMessage::Error { reason } => return Err(SessionError::Protocol(reason)),
             _ => return Err(SessionError::IdentityVerification),
@@ -554,6 +595,7 @@ async fn connect_inner(
             device_name: peer_device_name,
             public_key: peer_public_key,
             binary_file_chunks,
+            supports_scroll: negotiated_scroll,
         },
     ))
 }
@@ -897,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_hello_and_challenge_without_chunk_capability_default_to_json() {
+    fn v5_hello_and_challenge_without_capabilities_keep_legacy_defaults() {
         let key = [0u8; 32];
         let payload = serde_json::json!({
             "protocol_version": 5,
@@ -912,6 +954,7 @@ mod tests {
             serde_json::from_value::<SessionMessage>(hello).unwrap(),
             SessionMessage::Hello {
                 binary_file_chunks: false,
+                supports_scroll: false,
                 ..
             }
         ));
@@ -931,6 +974,7 @@ mod tests {
             serde_json::from_value::<SessionMessage>(challenge).unwrap(),
             SessionMessage::Challenge {
                 binary_file_chunks: false,
+                supports_scroll: false,
                 ..
             }
         ));
@@ -1003,6 +1047,91 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn optional_scroll_negotiation_keeps_sessions_with_legacy_peers_usable() {
+        for (initiator_scroll, responder_scroll) in [(true, false), (false, true)] {
+            let (first, second, first_store, second_store, first_path, second_path) = stores();
+            let second_for_server = second.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let config = build_server_config(&second_for_server).unwrap();
+                let mut session = accept_inner(
+                    stream,
+                    &second_for_server,
+                    "Second",
+                    &second_store,
+                    config,
+                    responder_scroll,
+                )
+                .await
+                .unwrap();
+                assert!(!session.peer().supports_scroll);
+                assert_eq!(session.receive().await.unwrap().payload, b"usable");
+                session.send(Channel::Heartbeat, 2, b"ok").await.unwrap();
+            });
+            let mut client = connect_inner(
+                address,
+                &first,
+                "First",
+                &TrustedDevice {
+                    device_id: second.device_id(),
+                    device_name: "Second".into(),
+                    public_key: second.public_key(),
+                },
+                &first_store,
+                initiator_scroll,
+            )
+            .await
+            .unwrap();
+            assert!(!client.peer().supports_scroll);
+            client.send(Channel::Control, 1, b"usable").await.unwrap();
+            assert_eq!(client.receive().await.unwrap().payload, b"ok");
+            server.await.unwrap();
+            let _ = std::fs::remove_file(first_path);
+            let _ = std::fs::remove_file(second_path);
+        }
+    }
+
+    #[test]
+    fn inactive_scroll_extension_keeps_legacy_v5_handshake_encoding() {
+        let hello = SessionMessage::Hello {
+            protocol_version: 5,
+            session_id: "s".into(),
+            device_id: "i".into(),
+            device_name: "peer".into(),
+            public_key: [0; 32],
+            client_nonce: [1; 32],
+            binary_file_chunks: true,
+            supports_scroll: false,
+        };
+        assert!(
+            !serde_json::to_string(&hello)
+                .unwrap()
+                .contains("supports_scroll")
+        );
+        let mut transcript = SessionTranscript {
+            protocol_version: 5,
+            binary_file_chunks: true,
+            supports_scroll: false,
+            session_id: "s".into(),
+            initiator_device_id: "i".into(),
+            responder_device_id: "r".into(),
+            initiator_public_key: [0; 32],
+            responder_public_key: [1; 32],
+            client_nonce: [2; 32],
+            server_nonce: [3; 32],
+        };
+        let legacy = transcript.signing_payload(b"challenge");
+        assert!(legacy.ends_with(&[3; 32]));
+        transcript.supports_scroll = true;
+        assert_eq!(
+            transcript.signing_payload(b"challenge"),
+            [legacy.as_slice(), b"\0scroll-v1"].concat()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn trusted_devices_establish_tls_session_and_exchange_frames() {
         let (first, second, first_store, second_store, first_path, second_path) = stores();
         let second_for_server = second.clone();
@@ -1014,6 +1143,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(session.peer().binary_file_chunks);
+            assert!(session.peer().supports_scroll);
             let frame = session.receive().await.unwrap();
             assert_eq!(frame.channel, Channel::Control);
             assert_eq!(frame.payload, b"hello");
@@ -1033,6 +1163,7 @@ mod tests {
         .await
         .unwrap();
         assert!(client.peer().binary_file_chunks);
+        assert!(client.peer().supports_scroll);
         client.send(Channel::Control, 1, b"hello").await.unwrap();
         let frame = client.receive().await.unwrap();
         assert_eq!(frame.channel, Channel::Heartbeat);

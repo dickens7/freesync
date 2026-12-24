@@ -3,6 +3,8 @@ public static class FreeSyncHandler {
     const ulong INPUT_MARKER = 0x46535943;
     const ulong PASTE_MARKER = 0x46535056;
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public uint Size; public RECT Monitor, Work; public uint Flags; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT {
         public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo;
     }
@@ -18,10 +20,19 @@ public static class FreeSyncHandler {
     [DllImport("user32.dll", SetLastError=true)] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", SetLastError=true)] static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
-    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
 
-    static FreeSyncHandler() { SetProcessDPIAware(); }
+    static FreeSyncHandler() {
+        // Cursor and monitor geometry must share native desktop coordinates.
+        // PowerShell may already have initialized its process DPI context.
+        try {
+            if (SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return;
+        } catch (EntryPointNotFoundException) {}
+        SetProcessDPIAware();
+    }
 
     static INPUT Key(ushort vk, bool down, ulong marker) {
         INPUT input = new INPUT();
@@ -41,6 +52,14 @@ public static class FreeSyncHandler {
             throw new InvalidOperationException("SendInput inserted " + sent + "/" + inputs.Length +
                 " events (Win32 " + error + "). Check the active desktop and target integrity level.");
         }
+    }
+
+    static INPUT Scroll(int delta, bool horizontal) {
+        INPUT input = new INPUT();
+        input.U.mi.dwFlags = horizontal ? 0x1000u : 0x0800u;
+        input.U.mi.mouseData = unchecked((uint)delta);
+        input.U.mi.dwExtraInfo = new UIntPtr(INPUT_MARKER);
+        return input;
     }
 
     static void Paste() {
@@ -83,16 +102,26 @@ public static class FreeSyncHandler {
                 input.U.mi.dwExtraInfo = new UIntPtr(INPUT_MARKER);
                 Send(input);
                 break;
+            case "scroll":
+                int horizontal = int.Parse(parts[1]);
+                int vertical = int.Parse(parts[2]);
+                if (horizontal != 0) Send(Scroll(horizontal, true));
+                if (vertical != 0) Send(Scroll(vertical, false));
+                break;
             case "cursor":
                 POINT point;
                 if (!GetCursorPos(out point))
                     throw new InvalidOperationException("GetCursorPos failed: " + Marshal.GetLastWin32Error());
                 return point.X + "," + point.Y;
             case "screen":
-                int width = GetSystemMetrics(0);
-                int height = GetSystemMetrics(1);
+                MONITORINFO display = new MONITORINFO();
+                display.Size = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+                if (!GetMonitorInfo(MonitorFromPoint(new POINT(), 1), ref display))
+                    throw new InvalidOperationException("GetMonitorInfo failed: " + Marshal.GetLastWin32Error());
+                int width = display.Monitor.Right - display.Monitor.Left;
+                int height = display.Monitor.Bottom - display.Monitor.Top;
                 if (width <= 0 || height <= 0) throw new InvalidOperationException("No active Windows display");
-                return width + "," + height;
+                return display.Monitor.Left + "," + display.Monitor.Top + "," + width + "," + height;
             case "paste":
                 Paste();
                 break;

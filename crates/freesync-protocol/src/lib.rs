@@ -14,6 +14,16 @@ pub enum Request {
         client: String,
     },
     GetStatus,
+    GetRuntimeInfo,
+    SetSharingPaused {
+        paused: bool,
+    },
+    ListTransfers,
+    CancelTransfer {
+        session_id: String,
+        transfer_id: String,
+        direction: TransferDirection,
+    },
     ListDevices,
     ListPendingPairings,
     ListSessions,
@@ -67,11 +77,19 @@ pub enum Response {
     HelloAck {
         daemon: String,
     },
+    SharingUpdated,
     Status {
         state: String,
         device_name: String,
         device_id: String,
     },
+    RuntimeInfo {
+        info: RuntimeInfo,
+    },
+    Transfers {
+        transfers: Vec<TransferInfo>,
+    },
+    TransferCancelled,
     Devices {
         devices: Vec<DiscoveredDevice>,
     },
@@ -168,6 +186,94 @@ pub struct LayoutDevice {
     pub enabled: bool,
 }
 
+impl ScreenLayout {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.devices.len() > 32 {
+            return Err("屏幕布局最多包含 32 台设备".to_owned());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for device in &self.devices {
+            if device.device_id.trim().is_empty()
+                || device.device_id.len() > 128
+                || device.device_id.chars().any(char::is_control)
+            {
+                return Err("屏幕布局包含无效的设备标识".to_owned());
+            }
+            if !seen.insert(&device.device_id) {
+                return Err("屏幕布局包含重复设备".to_owned());
+            }
+            if !(16..=65_536).contains(&device.width)
+                || !(16..=65_536).contains(&device.height)
+                || device.x.checked_add(device.width as i32).is_none()
+                || device.y.checked_add(device.height as i32).is_none()
+            {
+                return Err("屏幕尺寸或坐标超出支持范围".to_owned());
+            }
+        }
+        for (index, left) in self.devices.iter().enumerate().filter(|(_, d)| d.enabled) {
+            for right in self.devices[index + 1..].iter().filter(|d| d.enabled) {
+                if i64::from(left.x) < i64::from(right.x) + i64::from(right.width)
+                    && i64::from(right.x) < i64::from(left.x) + i64::from(left.width)
+                    && i64::from(left.y) < i64::from(right.y) + i64::from(right.height)
+                    && i64::from(right.y) < i64::from(left.y) + i64::from(left.height)
+                {
+                    return Err("已启用的屏幕不能重叠，请调整位置或停用其中一台设备".to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeatureStatus {
+    pub ready: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeInfo {
+    pub version: String,
+    pub platform: String,
+    pub pairing_port: u16,
+    pub session_port: u16,
+    pub log_directory: String,
+    #[serde(default)]
+    pub sharing_paused: bool,
+    pub input_capture: FeatureStatus,
+    pub paste_capture: FeatureStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferInfo {
+    pub transfer_id: String,
+    pub session_id: String,
+    pub device_name: String,
+    pub name: String,
+    pub direction: TransferDirection,
+    pub total_bytes: u64,
+    pub completed_bytes: u64,
+    pub state: TransferState,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TransferDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TransferState {
+    Queued,
+    Transferring,
+    Preparing,
+    Ready,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredDevice {
     pub instance_name: String,
@@ -222,11 +328,34 @@ pub enum InputMessage {
     MouseMove {
         x: i32,
         y: i32,
+        /// Optional sender-side layout units. Older version 5 peers ignore this
+        /// field, and messages without it retain their native-coordinate meaning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordinate_space: Option<InputCoordinateSpace>,
     },
     MouseButton {
         button: MouseButtonMessage,
         pressed: bool,
     },
+    Scroll {
+        delta_x: i32,
+        delta_y: i32,
+        unit: ScrollUnit,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ScrollUnit {
+    /// 120 units per wheel step. Positive X scrolls right and positive Y up.
+    Wheel,
+    /// Native logical pixels for a continuous trackpad or precision device.
+    Pixels,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InputCoordinateSpace {
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,6 +503,132 @@ pub enum PairingResponse {
 mod tests {
     use super::*;
 
+    fn layout_device(id: &str, x: i32, y: i32) -> LayoutDevice {
+        LayoutDevice {
+            device_id: id.to_owned(),
+            x,
+            y,
+            width: 1920,
+            height: 1080,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn layout_validation_accepts_four_adjacent_screens_and_disabled_overlap() {
+        let mut layout = ScreenLayout {
+            devices: vec![
+                layout_device("local", 0, 0),
+                layout_device("left", -1920, 0),
+                layout_device("right", 1920, 0),
+                layout_device("up", 0, -1080),
+                layout_device("down", 0, 1080),
+            ],
+        };
+        assert!(layout.validate().is_ok());
+        layout.devices.push(LayoutDevice {
+            enabled: false,
+            ..layout_device("disabled", 0, 0)
+        });
+        assert!(layout.validate().is_ok());
+        layout.devices.last_mut().unwrap().enabled = true;
+        assert!(layout.validate().is_err());
+    }
+
+    #[test]
+    fn layout_validation_rejects_duplicate_ids_invalid_extents_and_overflow() {
+        let local = layout_device("local", 0, 0);
+        for bad in [
+            LayoutDevice {
+                enabled: false,
+                ..local.clone()
+            },
+            LayoutDevice {
+                width: 0,
+                ..layout_device("peer", 1920, 0)
+            },
+            LayoutDevice {
+                height: 65_537,
+                ..layout_device("peer", 1920, 0)
+            },
+            LayoutDevice {
+                x: i32::MAX,
+                ..layout_device("peer", 1920, 0)
+            },
+            LayoutDevice {
+                y: i32::MAX,
+                ..layout_device("peer", 1920, 0)
+            },
+            layout_device(" ", 1920, 0),
+        ] {
+            assert!(
+                ScreenLayout {
+                    devices: vec![local.clone(), bad]
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(ScreenLayout::default().validate().is_ok());
+        assert!(
+            ScreenLayout {
+                devices: (0..33)
+                    .map(|i| LayoutDevice {
+                        enabled: false,
+                        ..layout_device(&i.to_string(), 0, 0)
+                    })
+                    .collect()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_and_transfer_information_round_trips_over_ipc() {
+        let runtime = RuntimeInfo {
+            version: "0.1.0".into(),
+            platform: "macos".into(),
+            pairing_port: 24800,
+            session_port: 24801,
+            log_directory: "/logs".into(),
+            sharing_paused: false,
+            input_capture: FeatureStatus {
+                ready: false,
+                message: "waiting".into(),
+            },
+            paste_capture: FeatureStatus {
+                ready: true,
+                message: "ready".into(),
+            },
+        };
+        let encoded = serde_json::to_vec(&Response::RuntimeInfo {
+            info: runtime.clone(),
+        })
+        .unwrap();
+        assert!(
+            matches!(serde_json::from_slice::<Response>(&encoded).unwrap(), Response::RuntimeInfo { info } if info == runtime)
+        );
+        let transfer = TransferInfo {
+            transfer_id: "transfer".into(),
+            session_id: "session".into(),
+            device_name: "peer".into(),
+            name: "large.bin".into(),
+            direction: TransferDirection::Incoming,
+            total_bytes: u64::from(u32::MAX) + 100,
+            completed_bytes: 65_536,
+            state: TransferState::Transferring,
+            error: None,
+        };
+        let encoded = serde_json::to_vec(&Response::Transfers {
+            transfers: vec![transfer.clone()],
+        })
+        .unwrap();
+        assert!(
+            matches!(serde_json::from_slice::<Response>(&encoded).unwrap(), Response::Transfers { transfers } if transfers == vec![transfer])
+        );
+    }
+
     #[test]
     fn business_messages_round_trip_as_json() {
         let message = BusinessMessage::File(FileMessage::Chunk {
@@ -398,6 +653,62 @@ mod tests {
         let encoded = serde_json::to_string(&message).unwrap();
         assert!(encoded.contains("MouseButton"));
         assert!(encoded.contains("Other"));
+    }
+
+    #[test]
+    fn scroll_preserves_direction_precision_and_units_over_json() {
+        for unit in [ScrollUnit::Wheel, ScrollUnit::Pixels] {
+            let message = BusinessMessage::Input(InputMessage::Scroll {
+                delta_x: -30,
+                delta_y: 120,
+                unit,
+            });
+            let encoded = serde_json::to_vec(&message).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<BusinessMessage>(&encoded).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_coordinate_space_preserves_version_five_compatibility() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        enum LegacyInput {
+            MouseMove { x: i32, y: i32 },
+        }
+        let legacy = LegacyInput::MouseMove { x: 100, y: 200 };
+        let decoded =
+            serde_json::from_str::<InputMessage>(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            InputMessage::MouseMove {
+                x: 100,
+                y: 200,
+                coordinate_space: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&decoded).unwrap(),
+            serde_json::to_string(&legacy).unwrap(),
+        );
+        let current = InputMessage::MouseMove {
+            x: 100,
+            y: 200,
+            coordinate_space: Some(InputCoordinateSpace {
+                width: 1920,
+                height: 1080,
+            }),
+        };
+        let encoded = serde_json::to_string(&current).unwrap();
+        assert_eq!(
+            serde_json::from_str::<LegacyInput>(&encoded).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            serde_json::from_str::<InputMessage>(&encoded).unwrap(),
+            current
+        );
     }
 
     #[test]
@@ -491,5 +802,26 @@ mod tests {
         let encoded = serde_json::to_vec(&message).unwrap();
         let decoded: ClipboardData = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn transfer_cancellation_preserves_session_and_direction() {
+        let request = Request::CancelTransfer {
+            session_id: "session".into(),
+            transfer_id: "transfer".into(),
+            direction: TransferDirection::Incoming,
+        };
+        let encoded = serde_json::to_vec(&request).unwrap();
+        assert!(
+            matches!(serde_json::from_slice::<Request>(&encoded).unwrap(),
+                Request::CancelTransfer { session_id, transfer_id, direction: TransferDirection::Incoming }
+                    if session_id == "session" && transfer_id == "transfer"
+            )
+        );
+        let encoded = serde_json::to_vec(&Response::TransferCancelled).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Response>(&encoded).unwrap(),
+            Response::TransferCancelled
+        ));
     }
 }

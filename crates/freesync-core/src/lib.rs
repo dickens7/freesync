@@ -2,6 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool, mpsc::Receiver};
 
 use freesync_platform::{ClipboardContent, InputEvent, PlatformResult, PlatformServices};
+use freesync_protocol::FeatureStatus;
+mod health;
+
+mod activity;
+pub use activity::TransferTracker;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreStatus {
@@ -12,6 +17,8 @@ pub struct CoreStatus {
 pub struct FreeSyncCore {
     platform: PlatformServices,
     device_name: String,
+    health: health::ListenerHealth,
+    transfers: Arc<TransferTracker>,
 }
 
 impl FreeSyncCore {
@@ -24,6 +31,8 @@ impl FreeSyncCore {
         Ok(Self {
             platform,
             device_name,
+            health: health::ListenerHealth::default(),
+            transfers: Arc::new(TransferTracker::default()),
         })
     }
 
@@ -36,6 +45,26 @@ impl FreeSyncCore {
 
     pub fn platform(&self) -> &PlatformServices {
         &self.platform
+    }
+
+    pub fn input_capture_status(&self) -> FeatureStatus {
+        self.health.input()
+    }
+
+    pub fn paste_capture_status(&self) -> FeatureStatus {
+        self.health.paste()
+    }
+
+    pub fn set_input_capture_status(&self, ready: bool, message: impl Into<String>) {
+        self.health.set_input(ready, message.into());
+    }
+
+    pub fn set_paste_capture_status(&self, ready: bool, message: impl Into<String>) {
+        self.health.set_paste(ready, message.into());
+    }
+
+    pub fn transfer_tracker(&self) -> Arc<TransferTracker> {
+        Arc::clone(&self.transfers)
     }
 
     pub fn inject_input(&self, event: InputEvent) -> PlatformResult<()> {

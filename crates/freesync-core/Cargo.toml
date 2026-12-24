@@ -9,4 +9,5 @@ workspace = true
 
 [dependencies]
 freesync-platform = { path = "../freesync-platform" }
+freesync-protocol = { path = "../freesync-protocol" }
 

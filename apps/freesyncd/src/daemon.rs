@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,9 @@ use freesync_discovery::{
     session_socket_addresses, socket_addresses,
 };
 use freesync_identity::{IdentityStore, TrustStore};
+use freesync_ipc::service::DaemonLease;
 use freesync_ipc::{
-    Endpoint, MAX_IPC_LINE_BYTES, PROTOCOL_VERSION, Request, Response, remove_endpoint,
-    write_endpoint,
+    Endpoint, MAX_IPC_LINE_BYTES, PROTOCOL_VERSION, Request, Response, RuntimeInfo,
 };
 use freesync_pairing::probe;
 use freesync_pairing::{PairingApproval, PairingCandidate, PairingServer, pair_once};
@@ -29,7 +30,7 @@ use freesync_platform::{
 use freesync_protocol::{
     BusinessMessage, ClipboardData, ClipboardFilePreview, ClipboardMessage, ClipboardOfferInfo,
     ClipboardOfferKind, ControlMessage, DiscoveredDevice as IpcDevice, FileMessage, FileOfferInfo,
-    InputMessage, MouseButtonMessage, PendingPairing, ScreenLayout, SessionInfo,
+    InputMessage, MouseButtonMessage, PendingPairing, ScreenLayout, SessionInfo, TransferDirection,
 };
 use freesync_session::{
     Channel, Session, SessionFrame, accept_with_config as accept_session_with_config,
@@ -96,6 +97,16 @@ impl DiscoveryRegistry {
         }
     }
 
+    fn update_if_absent(&self, device: DiscoveredDevice) {
+        if device.device_id != self.own_device_id {
+            self.devices
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(device.device_id.clone())
+                .or_insert(device);
+        }
+    }
+
     fn remove(&self, instance_name: &str) {
         self.devices
             .lock()
@@ -158,6 +169,23 @@ struct ApprovalBroker {
 
 struct SessionRegistry {
     sessions: Mutex<HashMap<String, SessionEntry>>,
+    connecting: Mutex<HashSet<String>>,
+    paused: AtomicBool,
+}
+
+struct ConnectionAttempt {
+    registry: Arc<SessionRegistry>,
+    device_id: String,
+}
+
+impl Drop for ConnectionAttempt {
+    fn drop(&mut self) {
+        self.registry
+            .connecting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.device_id);
+    }
 }
 
 struct SessionEntry {
@@ -181,7 +209,16 @@ enum SessionCommand {
         offer_id: String,
         paste_after: bool,
     },
-    SendFile(PathBuf),
+    SendFile {
+        path: PathBuf,
+        total_bytes: u64,
+        accepted: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    CancelTransfer {
+        transfer_id: String,
+        direction: TransferDirection,
+        accepted: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     Input(InputMessage),
 }
 
@@ -483,7 +520,23 @@ impl SessionRegistry {
     fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            connecting: Mutex::new(HashSet::new()),
+            paused: AtomicBool::new(false),
         }
+    }
+
+    fn begin_connect(self: &Arc<Self>, device_id: &str) -> Option<ConnectionAttempt> {
+        let mut connecting = self.connecting.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_paused()
+            || self.has_device(device_id)
+            || !connecting.insert(device_id.to_owned())
+        {
+            return None;
+        }
+        Some(ConnectionAttempt {
+            registry: Arc::clone(self),
+            device_id: device_id.to_owned(),
+        })
     }
 
     fn register(
@@ -496,8 +549,16 @@ impl SessionRegistry {
             .sessions
             .lock()
             .expect("session registry mutex poisoned");
-        // Keep at most one active session per peer device so duplicate
-        // connections cannot break unambiguous edge handoff or shortcut paste.
+        if self.is_paused() {
+            return closed;
+        }
+        // Both ends see the same session IDs. Always keep the smaller ID so
+        // simultaneous outgoing connections converge on the same socket.
+        if sessions.values().any(|entry| {
+            entry.info.device_id == session.device_id && entry.info.session_id <= session.session_id
+        }) {
+            return closed;
+        }
         sessions.retain(|_, entry| entry.info.device_id != session.device_id);
         sessions.insert(
             session.session_id.clone(),
@@ -508,6 +569,29 @@ impl SessionRegistry {
             },
         );
         closed
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let _ = self.persist_pause(paused, || Ok(()));
+    }
+
+    fn persist_pause(
+        &self,
+        paused: bool,
+        persist: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        // Serialize disk publication and live state across concurrent UIs.
+        persist()?;
+        self.paused.store(paused, Ordering::Release);
+        if paused {
+            sessions.clear();
+        }
+        Ok(())
     }
 
     fn has_device(&self, device_id: &str) -> bool {
@@ -860,6 +944,7 @@ struct DaemonContext {
     clipboard_state: Arc<ClipboardSyncState>,
     file_offers: Arc<FileOfferStore>,
     layout: Arc<Mutex<ScreenLayout>>,
+    runtime_info: RuntimeInfo,
 }
 
 #[derive(Clone)]
@@ -871,6 +956,7 @@ struct SessionServices {
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut lease = DaemonLease::acquire()?;
     let config = load_or_create()
         .map_err(|error| io::Error::other(format!("load FreeSync config failed: {error}")))?;
     let log_directory = log_dir().map_err(|error| {
@@ -918,10 +1004,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         session_port,
     })?;
     let registry = Arc::new(DiscoveryRegistry::new(identity.device_id()));
+    reconnect::restore(&registry);
     let sessions = Arc::new(SessionRegistry::new());
+    sessions.set_paused(config.sharing_paused);
     let clipboard_state = Arc::new(ClipboardSyncState::new(&core));
     let file_offers = Arc::new(FileOfferStore::new());
-    let layout = Arc::new(Mutex::new(ScreenLayout::default()));
+    let saved_layout = freesync_config::screen_layout_path()
+        .and_then(|path| layout::load(&path))
+        .unwrap_or_else(|error| {
+            warn!(%error, "saved screen layout is unavailable; using an empty layout");
+            ScreenLayout::default()
+        });
+    let layout = Arc::new(Mutex::new(saved_layout));
     let discovery_events = discovery.browse()?;
     let discovery_registry = Arc::clone(&registry);
     let discovery_runtime = tokio::runtime::Handle::current();
@@ -933,6 +1027,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         clipboard_state: Arc::clone(&clipboard_state),
         file_offers: Arc::clone(&file_offers),
     };
+    let reconnect_task = tokio::spawn(reconnect::run(
+        Arc::clone(&registry),
+        identity.clone(),
+        config.device_name.clone(),
+        discovery_services.clone(),
+    ));
     let discovery_task = tokio::task::spawn_blocking(move || {
         while let Ok(event) = discovery_events.recv() {
             match event {
@@ -978,6 +1078,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 mdns_sd::ServiceEvent::ServiceRemoved(_, fullname) => {
                     discovery_registry.remove(&fullname);
+                    reconnect::restore(&discovery_registry);
                 }
                 _ => {}
             }
@@ -1087,6 +1188,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut ticker = tokio::time::interval(Duration::from_millis(750));
             loop {
                 ticker.tick().await;
+                if sessions.is_paused() {
+                    continue;
+                }
                 let Some(content) = clipboard_state.poll(&core, &file_offers) else {
                     continue;
                 };
@@ -1126,7 +1230,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         token: uuid::Uuid::new_v4().to_string(),
         protocol_version: PROTOCOL_VERSION,
     };
-    write_endpoint(&endpoint)?;
+    lease.publish(&endpoint)?;
+    let runtime_info = RuntimeInfo {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        pairing_port: pairing_address.port(),
+        session_port,
+        log_directory: log_directory.to_string_lossy().into_owned(),
+        sharing_paused: sessions.is_paused(),
+        input_capture: core.input_capture_status(),
+        paste_capture: core.paste_capture_status(),
+    };
     info!(
         address = %endpoint.address,
         device_name = %config.device_name,
@@ -1136,6 +1250,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "freesyncd started"
     );
 
+    // Keep the signal receiver alive across accepts so a shutdown notification
+    // cannot be discarded when an IPC connection wins the select.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -1162,10 +1280,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         clipboard_state: Arc::clone(&clipboard_state),
                         file_offers: Arc::clone(&file_offers),
                         layout: Arc::clone(&layout),
+                        runtime_info: runtime_info.clone(),
                     },
                 ));
             }
-            result = shutdown_signal() => {
+            result = &mut shutdown => {
                 result?;
                 break;
             }
@@ -1180,8 +1299,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         task.abort();
     }
     discovery_task.abort();
+    reconnect_task.abort();
     let _ = discovery.shutdown();
-    remove_endpoint();
+    drop(lease);
     info!("freesyncd stopped");
 
     Ok(())
@@ -1191,12 +1311,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 enum EdgeDirection {
     Left,
     Right,
+    Up,
+    Down,
 }
 
 fn local_edge_anchor(screen_x: i32, screen_width: u32, direction: EdgeDirection) -> i32 {
     match direction {
-        EdgeDirection::Right => screen_x + screen_width as i32 - 8,
-        EdgeDirection::Left => screen_x + 8,
+        EdgeDirection::Right | EdgeDirection::Down => screen_x
+            .saturating_add(screen_width as i32)
+            .saturating_sub(8),
+        EdgeDirection::Left | EdgeDirection::Up => screen_x.saturating_add(8),
     }
 }
 
@@ -1205,27 +1329,21 @@ fn start_paste_routing_task(
     sessions: Arc<SessionRegistry>,
     file_offers: Arc<FileOfferStore>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let initial = core
-        .start_paste_listener()
-        .map_err(|error| warn!(%error,"paste listener unavailable"))
-        .ok()?;
     Some(tokio::spawn(async move {
-        let mut current = Some(initial);
         loop {
-            let (paste_events, paste_enabled) = match current.take() {
-                Some(pair) => pair,
-                None => {
+            let (paste_events, paste_enabled) = match core.start_paste_listener() {
+                Ok(pair) => {
+                    core.set_paste_capture_status(true, "粘贴快捷键监听已就绪");
+                    pair
+                }
+                Err(error) => {
+                    core.set_paste_capture_status(
+                        false,
+                        format!("粘贴监听不可用，{error}。请检查辅助功能和输入监控权限"),
+                    );
+                    warn!(%error, "paste listener unavailable; will retry");
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    match core.start_paste_listener() {
-                        Ok(pair) => {
-                            info!("paste listener restarted after interruption");
-                            pair
-                        }
-                        Err(error) => {
-                            warn!(%error, "paste listener restart failed");
-                            continue;
-                        }
-                    }
+                    continue;
                 }
             };
             let (event_sender, mut event_receiver) = mpsc::channel(8);
@@ -1239,7 +1357,9 @@ fn start_paste_routing_task(
                     }
                 });
             if spawned.is_err() {
+                core.set_paste_capture_status(false, "无法启动粘贴监听线程，将自动重试");
                 warn!("failed to spawn paste event bridge thread");
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
             {
@@ -1258,14 +1378,18 @@ fn start_paste_routing_task(
                     warn!(%error, "clipboard request could not be queued");
                 }
             }
+            core.set_paste_capture_status(false, "粘贴监听已断开，正在恢复");
             warn!("paste listener disconnected; scheduling restart");
         }
     }))
 }
 
+mod activity;
 mod finalize;
 mod handoff;
+mod layout;
 mod outbound;
+mod reconnect;
 use handoff::run_edge_switcher;
 
 async fn run_authenticated_session(
@@ -1278,7 +1402,7 @@ async fn run_authenticated_session(
     file_offers: Arc<FileOfferStore>,
 ) {
     let (peer, mut reader, writer) = session.into_split();
-    let (outgoing, driver) = outbound::Outgoing::start(peer, writer);
+    let (outgoing, driver) = outbound::Outgoing::start(peer, writer, core.transfer_tracker());
     tokio::pin!(driver);
     let session_id = outgoing.peer.session_id.clone();
     let (command_tx, mut command_rx) = mpsc::channel(128);
@@ -1332,6 +1456,16 @@ async fn run_authenticated_session(
             }
             command = command_rx.recv() => {
                 let Some(command) = command else { break };
+                let command = match command {
+                    SessionCommand::CancelTransfer { transfer_id, direction, accepted } => {
+                        let result = activity::cancel_transfer(
+                            &core, &outgoing, &mut incoming_files, &mut batches, &file_offers, &transfer_id, direction,
+                        );
+                        let _ = accepted.send(result);
+                        continue;
+                    }
+                    command => command,
+                };
                 if let SessionCommand::RequestClipboardOffer { offer_id, paste_after }
                     | SessionCommand::RequestFileOffer { offer_id, paste_after } = &command
                 {
@@ -1436,6 +1570,14 @@ async fn run_authenticated_session(
             .await;
     }
     drop(batches);
+    core.transfer_tracker().close_session(
+        &session_id,
+        if revoked {
+            "设备信任已撤销或会话被替换"
+        } else {
+            "连接已关闭，传输未完成"
+        },
+    );
     file_offers.remove_remote_session(&session_id);
     sessions.remove(&session_id);
     info!(%address, "authenticated session closed");
@@ -1595,14 +1737,19 @@ fn handle_business_frame(
             {
                 return Err("clipboard response does not match a pending request".to_owned());
             }
-            if let Err(error) =
-                clipboard_state.finish_paste(core, file_offers, session_id, &content_id, content)
-            {
+            activity::content_received(core, &outgoing.peer, &content_id, &content)?;
+            let result =
+                clipboard_state.finish_paste(core, file_offers, session_id, &content_id, content);
+            activity::content_result(core, &outgoing.peer, &content_id, &result);
+            if let Err(error) = result {
                 warn!(%error, "clipboard delivery failed, keeping session open");
             }
         }
         (Channel::File, BusinessMessage::File(message)) => {
             let session_id = &outgoing.peer.session_id;
+            if batches.ignores_cancelled(&message) {
+                return Ok(true);
+            }
             match &message {
                 FileMessage::ImageBegin {
                     content_id,
@@ -1662,14 +1809,36 @@ fn handle_business_frame(
                         return Err("transfer no longer matches the pending request".to_owned());
                     }
                 }
-                FileMessage::Cancel { transfer_id, .. } => {
+                FileMessage::Cancel {
+                    transfer_id,
+                    reason,
+                } => {
                     outgoing.cancel(transfer_id);
+                    activity::cancel_incoming(
+                        core,
+                        &outgoing.peer,
+                        incoming_files,
+                        batches,
+                        transfer_id,
+                        reason,
+                    );
                     // Before a stream starts its offer ID identifies the cancellation.
                     let offer_id = incoming_files
                         .get(transfer_id)
                         .and_then(IncomingFile::clipboard_offer_id)
                         .or_else(|| batches.pending.get(transfer_id).map(String::as_str))
-                        .unwrap_or(transfer_id);
+                        .or_else(|| {
+                            batches.staged.iter().find_map(|(offer, files)| {
+                                files
+                                    .iter()
+                                    .any(|file| file.transfer_id == *transfer_id)
+                                    .then_some(offer.as_str())
+                            })
+                        })
+                        .unwrap_or(transfer_id)
+                        .to_owned();
+                    batches.remember_cancelled_transfer(transfer_id);
+                    batches.remember_cancelled_offer(&offer_id);
                     if file_offers
                         .remote()
                         .by_session
@@ -1678,13 +1847,15 @@ fn handle_business_frame(
                             entry.preview.offer_id == offer_id && entry.request.is_some()
                         })
                     {
-                        file_offers.remove_remote_offer(offer_id, session_id);
-                        batches.staged.remove(offer_id);
+                        file_offers.remove_remote_offer(&offer_id, session_id);
+                        batches.staged.remove(&offer_id);
                     }
                 }
                 _ => {}
             }
-            if let Some(completed) = handle_file_message(core, incoming_files, message)? {
+            if let Some(completed) =
+                activity::file_message(core, &outgoing.peer, incoming_files, message)?
+            {
                 batches.stage(completed)?;
             }
         }
@@ -1703,7 +1874,24 @@ fn map_input_message(message: InputMessage) -> Result<InputEvent, String> {
             }
             InputEvent::Key(KeyEvent { key, pressed })
         }
-        InputMessage::MouseMove { x, y } => InputEvent::MouseMove(MouseMoveEvent { x, y }),
+        InputMessage::MouseMove { x, y, .. } => InputEvent::MouseMove(MouseMoveEvent { x, y }),
+        InputMessage::Scroll {
+            delta_x,
+            delta_y,
+            unit,
+        } => {
+            if delta_x.unsigned_abs() > 1_000_000 || delta_y.unsigned_abs() > 1_000_000 {
+                return Err("scroll delta is out of range".into());
+            }
+            InputEvent::Scroll(freesync_platform::ScrollEvent {
+                delta_x,
+                delta_y,
+                unit: match unit {
+                    freesync_protocol::ScrollUnit::Wheel => freesync_platform::ScrollUnit::Wheel,
+                    freesync_protocol::ScrollUnit::Pixels => freesync_platform::ScrollUnit::Pixels,
+                },
+            })
+        }
         InputMessage::MouseButton { button, pressed } => {
             InputEvent::MouseButton(MouseButtonEvent {
                 button: match button {
@@ -2017,6 +2205,25 @@ async fn handle_client(
                     device_id: context.identity.device_id(),
                 }
             }
+            Ok(Request::GetRuntimeInfo) if authenticated => {
+                let mut info = context.runtime_info.clone();
+                info.sharing_paused = context.sessions.is_paused();
+                info.input_capture = context.core.input_capture_status();
+                info.paste_capture = context.core.paste_capture_status();
+                Response::RuntimeInfo { info }
+            }
+            Ok(Request::SetSharingPaused { paused }) if authenticated => {
+                match context.sessions.persist_pause(paused, || {
+                    let mut config = load_or_create()?;
+                    config.sharing_paused = paused;
+                    freesync_config::save(&config)
+                }) {
+                    Ok(()) => Response::SharingUpdated,
+                    Err(error) => Response::Error {
+                        message: format!("无法保存共享状态，{error}"),
+                    },
+                }
+            }
             Ok(Request::ListDevices) if authenticated => match TrustStore::default_path() {
                 Ok(path) => match context.registry.all(&TrustStore::new(path)) {
                     Ok(devices) => Response::Devices { devices },
@@ -2031,6 +2238,26 @@ async fn handle_client(
             Ok(Request::ListPendingPairings) if authenticated => Response::PendingPairings {
                 pairings: context.approval.pending(),
             },
+            Ok(Request::ListTransfers) if authenticated => Response::Transfers {
+                transfers: context.core.transfer_tracker().all(),
+            },
+            Ok(Request::CancelTransfer {
+                session_id,
+                transfer_id,
+                direction,
+            }) if authenticated => {
+                match activity::request_cancel(
+                    &context.sessions,
+                    &session_id,
+                    transfer_id,
+                    direction,
+                )
+                .await
+                {
+                    Ok(()) => Response::TransferCancelled,
+                    Err(message) => Response::Error { message },
+                }
+            }
             Ok(Request::ListSessions) if authenticated => Response::Sessions {
                 sessions: context.sessions.all(),
             },
@@ -2140,10 +2367,13 @@ async fn handle_client(
                 let path = PathBuf::from(path);
                 match std::fs::metadata(&path) {
                     Ok(metadata) if metadata.is_file() => {
-                        match context
-                            .sessions
-                            .send(&session_id, SessionCommand::SendFile(path))
-                            .await
+                        match outbound::request_file_send(
+                            &context.sessions,
+                            &session_id,
+                            path,
+                            metadata.len(),
+                        )
+                        .await
                         {
                             Ok(()) => Response::FileSendStarted,
                             Err(message) => Response::Error { message },
@@ -2165,18 +2395,13 @@ async fn handle_client(
                     .clone(),
             },
             Ok(Request::SetLayout { layout }) if authenticated => {
-                if layout.devices.len() > 32
-                    || layout
-                        .devices
-                        .iter()
-                        .any(|device| device.device_id.trim().is_empty())
+                match freesync_config::screen_layout_path()
+                    .and_then(|path| layout::save_and_replace(&path, &context.layout, layout))
                 {
-                    Response::Error {
-                        message: "screen layout is invalid".to_owned(),
-                    }
-                } else {
-                    *context.layout.lock().expect("layout mutex poisoned") = layout.clone();
-                    Response::Layout { layout }
+                    Ok(layout) => Response::Layout { layout },
+                    Err(error) => Response::Error {
+                        message: format!("保存屏幕布局失败，当前设置未改变 · {error}"),
+                    },
                 }
             }
             Ok(Request::AddManualDevice {
@@ -2235,7 +2460,11 @@ async fn handle_client(
                 }
             }
             Ok(Request::ConnectDevice { device_id }) if authenticated => {
-                if let Some(device) = context.registry.get(&device_id) {
+                if context.sessions.is_paused() {
+                    Response::Error {
+                        message: "共享已暂停，请先恢复共享再连接设备".to_owned(),
+                    }
+                } else if let Some(device) = context.registry.get(&device_id) {
                     if context.sessions.has_device(&device_id) {
                         Response::ConnectionStarted
                     } else {
@@ -2371,6 +2600,7 @@ async fn add_manual_device(
         port: pairing_port,
         session_port: peer.session_port,
     };
+    reconnect::remember(&device).map_err(|error| format!("无法保存设备地址，{error}"))?;
     context.registry.update(device.clone());
     let trusted = TrustStore::default_path()
         .map(TrustStore::new)
@@ -2478,6 +2708,9 @@ async fn start_outgoing_session(
     clipboard_state: Arc<ClipboardSyncState>,
     file_offers: Arc<FileOfferStore>,
 ) -> Result<(), String> {
+    let Some(_attempt) = sessions.begin_connect(&device.device_id) else {
+        return Ok(());
+    };
     let trust_store = TrustStore::default_path()
         .map(TrustStore::new)
         .map_err(|error| error.to_string())?;
@@ -3080,34 +3313,161 @@ mod tests {
     }
 
     #[test]
-    fn session_registry_deduplicates_by_device_id() {
-        let registry = SessionRegistry::new();
-        let (tx1, _rx1) = mpsc::channel(4);
-        let (tx2, _rx2) = mpsc::channel(4);
-        let mut closed1 = registry.register(
-            SessionInfo {
-                session_id: "s1".into(),
-                device_id: "peer-1".into(),
-                device_name: "Peer".into(),
-                state: "connected".into(),
-            },
-            tx1,
+    fn simultaneous_sessions_converge_independent_of_registration_order() {
+        for ids in [["s1", "s2"], ["s2", "s1"]] {
+            let registry = SessionRegistry::new();
+            let mut lifetimes = Vec::new();
+            for id in ids {
+                let (sender, _receiver) = mpsc::channel(4);
+                lifetimes.push((
+                    id,
+                    registry.register(
+                        SessionInfo {
+                            session_id: id.into(),
+                            device_id: "peer-1".into(),
+                            device_name: "Peer".into(),
+                            state: "connected".into(),
+                        },
+                        sender,
+                    ),
+                ));
+            }
+            assert_eq!(registry.all().len(), 1);
+            assert_eq!(registry.all()[0].session_id, "s1");
+            assert!(registry.has_device("peer-1"));
+            for (id, mut closed) in lifetimes {
+                assert_eq!(
+                    closed.try_recv().unwrap_err(),
+                    if id == "s1" {
+                        tokio::sync::oneshot::error::TryRecvError::Empty
+                    } else {
+                        tokio::sync::oneshot::error::TryRecvError::Closed
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outgoing_connection_attempts_are_exclusive_and_release_on_drop() {
+        let registry = Arc::new(SessionRegistry::new());
+        let first = registry.begin_connect("peer").unwrap();
+        assert!(registry.begin_connect("peer").is_none());
+        assert!(registry.begin_connect("other").is_some());
+        drop(first);
+        assert!(registry.begin_connect("peer").is_some());
+    }
+
+    #[test]
+    fn paused_sharing_closes_sessions_and_blocks_reconnect_until_resumed() {
+        let registry = Arc::new(SessionRegistry::new());
+        let info = SessionInfo {
+            session_id: "pause-session".into(),
+            device_id: "peer".into(),
+            device_name: "Peer".into(),
+            state: "connected".into(),
+        };
+        let (sender, _receiver) = mpsc::channel(4);
+        let mut closed = registry.register(info.clone(), sender);
+        assert!(
+            registry
+                .persist_pause(true, || Err(io::Error::other("disk unavailable")))
+                .is_err()
         );
-        let _closed2 = registry.register(
-            SessionInfo {
-                session_id: "s2".into(),
-                device_id: "peer-1".into(),
-                device_name: "Peer".into(),
-                state: "connected".into(),
-            },
-            tx2,
+        assert!(!registry.is_paused());
+        assert!(registry.has_device("peer"));
+        registry.set_paused(true);
+        assert!(registry.all().is_empty());
+        assert_eq!(
+            closed.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
         );
-        // The older session's lifetime channel must be closed upon replacement.
-        assert!(closed1.try_recv().is_err());
-        let sessions = registry.all();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].session_id, "s2");
-        assert!(registry.has_device("peer-1"));
+        assert!(registry.begin_connect("peer").is_none());
+        let (sender, _receiver) = mpsc::channel(4);
+        let mut rejected = registry.register(info.clone(), sender);
+        assert_eq!(
+            rejected.try_recv().unwrap_err(),
+            tokio::sync::oneshot::error::TryRecvError::Closed
+        );
+        assert!(registry.all().is_empty());
+        registry.set_paused(false);
+        assert!(registry.begin_connect("peer").is_some());
+        let (sender, _receiver) = mpsc::channel(4);
+        let _closed = registry.register(info, sender);
+        assert!(registry.has_device("peer"));
+    }
+
+    #[tokio::test]
+    async fn manual_connection_while_paused_returns_an_actionable_error_over_ipc() {
+        let core = Arc::new(FreeSyncCore::new(PlatformServices::mock(), "Test".into()).unwrap());
+        let identity = freesync_identity::DeviceIdentity::from_secret_bytes([81; 32]);
+        let sessions = Arc::new(SessionRegistry::new());
+        sessions.set_paused(true);
+        let context = DaemonContext {
+            registry: Arc::new(DiscoveryRegistry::new(identity.device_id())),
+            approval: Arc::new(ApprovalBroker::new()),
+            identity,
+            device_name: "Test".into(),
+            sessions: sessions.clone(),
+            clipboard_state: Arc::new(ClipboardSyncState::new(&core)),
+            file_offers: Arc::new(FileOfferStore::new()),
+            layout: Arc::default(),
+            runtime_info: RuntimeInfo {
+                version: "test".into(),
+                platform: "test".into(),
+                pairing_port: 24800,
+                session_port: 24801,
+                log_directory: String::new(),
+                sharing_paused: true,
+                input_capture: core.input_capture_status(),
+                paste_capture: core.paste_capture_status(),
+            },
+            core,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, address) = listener.accept().await.unwrap();
+        let handler = tokio::spawn(handle_client(
+            server,
+            address,
+            Arc::new("fixture".into()),
+            context,
+        ));
+        let (reader, mut writer) = client.into_split();
+        let mut reader = BufReader::new(reader);
+        for request in [
+            Request::Hello {
+                token: "fixture".into(),
+                client: "test".into(),
+            },
+            Request::ConnectDevice {
+                device_id: "peer".into(),
+            },
+        ] {
+            let mut bytes = serde_json::to_vec(&request).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let response: Response = serde_json::from_str(&line).unwrap();
+            match request {
+                Request::Hello { .. } => assert!(matches!(response, Response::HelloAck { .. })),
+                Request::ConnectDevice { .. } => assert!(
+                    matches!(response, Response::Error { message } if message.contains("请先恢复共享"))
+                ),
+                _ => unreachable!(),
+            }
+        }
+        assert!(sessions.all().is_empty());
+        assert!(sessions.connecting.lock().unwrap().is_empty());
+        drop(reader);
+        drop(writer);
+        handler.await.unwrap();
     }
 
     #[tokio::test]

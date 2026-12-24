@@ -10,7 +10,8 @@ pub use clipboard::{ClipboardAdapter, ClipboardContent, ClipboardFile};
 pub use error::{PlatformError, PlatformResult};
 pub use filesystem::FilesystemAdapter;
 pub use input::{
-    InputAdapter, InputEvent, KeyEvent, MouseButton, MouseButtonEvent, MouseMoveEvent,
+    InputAdapter, InputEvent, KeyEvent, MouseButton, MouseButtonEvent, MouseMoveEvent, ScrollEvent,
+    ScrollUnit,
 };
 pub use mock::{MockClipboardAdapter, MockFilesystemAdapter, MockInputAdapter, MockSystemAdapter};
 pub use native::NativePlatformServices;

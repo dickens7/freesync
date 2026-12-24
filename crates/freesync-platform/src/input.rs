@@ -6,6 +6,23 @@ pub enum InputEvent {
     Key(KeyEvent),
     MouseMove(MouseMoveEvent),
     MouseButton(MouseButtonEvent),
+    Scroll(ScrollEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollEvent {
+    /// Positive X scrolls right and positive Y up.
+    pub delta_x: i32,
+    pub delta_y: i32,
+    pub unit: ScrollUnit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollUnit {
+    /// 120 units per wheel step, including fractional high-resolution deltas.
+    Wheel,
+    /// Logical pixels from continuous scrolling devices.
+    Pixels,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +107,8 @@ pub trait InputAdapter: Send + Sync {
         ))
     }
 
+    /// Primary display bounds in the same native coordinate units and origin
+    /// used by cursor_position and warp_cursor. These may be points or pixels.
     fn screen_bounds(&self) -> PlatformResult<(i32, i32, u32, u32)> {
         Err(crate::PlatformError::Unsupported(
             "screen bounds are unavailable on this platform".to_owned(),

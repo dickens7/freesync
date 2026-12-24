@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
 use core_graphics::{
     display::CGDisplay,
     event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, KeyCode},
-    event::{CGEventFlags, EventField},
+    event::{CGEventFlags, EventField, ScrollEventUnit},
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::CGPoint,
 };
@@ -83,6 +83,7 @@ pub struct MacInputAdapter {
     cursor: Mutex<Option<(f64, f64)>>,
     modifiers: Mutex<CGEventFlags>,
     held_buttons: Mutex<u8>,
+    scroll_remainder: Mutex<(i64, i64)>,
 }
 
 const LEFT_BUTTON_BIT: u8 = 1 << 0;
@@ -200,6 +201,37 @@ impl InputAdapter for MacInputAdapter {
                     CGPoint::new(position.0, position.1),
                 )
             }
+            InputEvent::Scroll(event) => {
+                let (x, y, unit) = match event.unit {
+                    crate::ScrollUnit::Pixels => {
+                        (event.delta_x, event.delta_y, ScrollEventUnit::PIXEL)
+                    }
+                    crate::ScrollUnit::Wheel => {
+                        let mut remainder = self
+                            .scroll_remainder
+                            .lock()
+                            .expect("macOS scroll mutex poisoned");
+                        (
+                            scroll_lines(event.delta_x, &mut remainder.0),
+                            scroll_lines(event.delta_y, &mut remainder.1),
+                            ScrollEventUnit::LINE,
+                        )
+                    }
+                };
+                if x == 0 && y == 0 {
+                    return Ok(());
+                }
+                let event = CGEvent::new_scroll_event(source, unit, 2, y, x.saturating_neg(), 0)
+                    .map_err(|_| accessibility_error())?;
+                event.set_flags(
+                    *self
+                        .modifiers
+                        .lock()
+                        .expect("macOS modifiers mutex poisoned"),
+                );
+                post_remote_input(&event);
+                Ok(())
+            }
         }
     }
 
@@ -270,6 +302,12 @@ impl InputAdapter for MacInputAdapter {
         }
         Ok(())
     }
+}
+
+fn scroll_lines(delta: i32, remainder: &mut i64) -> i32 {
+    let total = i64::from(delta) + *remainder;
+    *remainder = total % 120;
+    (total / 120).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 fn handoff_modifiers_clear(flags: CGEventFlags) -> bool {
@@ -604,6 +642,18 @@ mod tests {
         RIGHT_BUTTON_BIT, handoff_modifiers_clear, mac_key_code, macos_other_button_number,
         mouse_move_event_type,
     };
+
+    #[test]
+    fn high_resolution_wheel_motion_accumulates_in_both_directions() {
+        for delta in [30, -30] {
+            let mut remainder = 0;
+            let lines: i32 = (0..4)
+                .map(|_| super::scroll_lines(delta, &mut remainder))
+                .sum();
+            assert_eq!(lines, delta / 30);
+            assert_eq!(remainder, 0);
+        }
+    }
 
     #[test]
     fn local_modifier_release_cannot_be_owned_by_a_new_handoff() {

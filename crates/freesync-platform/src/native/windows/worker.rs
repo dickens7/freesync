@@ -150,6 +150,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scroll_injection_builds_signed_native_wheel_events_without_injecting_input() {
+        let source = concat!(include_str!("Input.cs"), "\n", include_str!("Desktop.cs"));
+        let handler = source.replace(
+            "public static string Execute(string request) {",
+            r#"
+            public static string Execute(string request) {
+                string[] p = request.Split(' ');
+                INPUT input = Scroll(int.Parse(p[0]), p[1] == "1");
+                return input.type + "," + input.U.mi.dwFlags + "," +
+                    unchecked((int)input.U.mi.mouseData) + "," + input.U.mi.dwExtraInfo.ToUInt64();
+            }
+            public static string UnusedExecute(string request) {
+        "#,
+        );
+        let slot = Mutex::new(None);
+        for (request, flags, delta) in [("-120 0", 2048, -120), ("30 1", 4096, 30)] {
+            assert_eq!(
+                request_worker(&slot, &handler, request, Duration::from_secs(2)).unwrap(),
+                format!("0,{flags},{delta},{}", 0x4653_5943u64)
+            );
+        }
+    }
+
+    #[test]
+    fn primary_screen_helper_returns_native_origin_and_extent_without_injecting_input() {
+        let source = concat!(include_str!("Input.cs"), "\n", include_str!("Desktop.cs"));
+        let slot = Mutex::new(None);
+        let geometry = request_worker(&slot, source, "screen", Duration::from_secs(2)).unwrap();
+        let fields: Vec<i64> = geometry.split(',').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(fields.len(), 4);
+        assert!(fields[2] > 0 && fields[3] > 0);
+        assert_eq!((fields[0], fields[1]), (0, 0));
+        let cursor = request_worker(&slot, source, "cursor", Duration::from_secs(2)).unwrap();
+        let fields: Vec<i32> = cursor.split(',').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(fields.len(), 2);
+    }
+
+    #[test]
+    fn native_handoff_helper_compiles_and_releases_for_local_recovery_shortcuts() {
+        let hook = include_str!("Handoff.cs")
+            .lines()
+            .filter(|line| !line.starts_with("using "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!(
+            "{hook}\n{}\n{}",
+            include_str!("Desktop.cs"),
+            r#"public static class FreeSyncHandler {
+                public static string Execute(string request) {
+                    string[] p = request.Split(' ');
+                    return FreeSyncHandoff.ShouldRelease(uint.Parse(p[0]), p[1] == "1",
+                        p[2] == "1", p[3] == "1", p[4] == "1").ToString();
+                }
+            }"#
+        );
+        let slot = Mutex::new(None);
+        for request in [
+            "27 1 1 0 0",
+            "27 1 0 1 0",
+            "9 0 1 0 0",
+            "115 0 1 0 0",
+            "91 0 0 0 0",
+            "65 0 0 0 1",
+        ] {
+            assert_eq!(
+                request_worker(&slot, &source, request, Duration::from_secs(2)).unwrap(),
+                "True"
+            );
+        }
+        for request in ["27 0 0 0 0", "27 1 0 0 0", "27 0 1 0 0", "86 1 0 0 0"] {
+            assert_eq!(
+                request_worker(&slot, &source, request, Duration::from_secs(2)).unwrap(),
+                "False"
+            );
+        }
+    }
+
+    #[test]
     fn console_token_requires_the_active_local_desktop() {
         let source = concat!(
             include_str!("Desktop.cs"),

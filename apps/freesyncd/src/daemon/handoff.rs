@@ -1,5 +1,5 @@
 use super::*;
-use freesync_protocol::LayoutDevice;
+use freesync_protocol::{InputCoordinateSpace, LayoutDevice};
 use std::sync::{atomic::Ordering, mpsc::TryRecvError};
 
 /// Remember releases, not keystroke history. Auto-repeat produces a single release.
@@ -23,7 +23,7 @@ impl Held {
                 },
                 *pressed,
             ),
-            InputMessage::MouseMove { .. } => return,
+            InputMessage::MouseMove { .. } | InputMessage::Scroll { .. } => return,
         };
         self.0.retain(|existing| existing != &release);
         if down {
@@ -85,12 +85,49 @@ impl<'a> Injected<'a> {
                 }
             }
         }
-        self.core
-            .inject_input(map_input_message(message.clone())?)
-            .map_err(|e| e.to_string())?;
+        let event = match &message {
+            InputMessage::MouseMove {
+                x,
+                y,
+                coordinate_space: Some(space),
+            } => InputEvent::MouseMove(map_remote_cursor(
+                (*x, *y),
+                *space,
+                self.core.screen_bounds().map_err(|e| e.to_string())?,
+            )?),
+            _ => map_input_message(message.clone())?,
+        };
+        self.core.inject_input(event).map_err(|e| e.to_string())?;
         self.held.observe(&message);
         Ok(None)
     }
+}
+
+fn map_remote_cursor(
+    cursor: (i32, i32),
+    space: InputCoordinateSpace,
+    bounds: (i32, i32, u32, u32),
+) -> Result<MouseMoveEvent, String> {
+    let (sx, sy, width, height) = bounds;
+    if !(16..=65_536).contains(&space.width)
+        || !(16..=65_536).contains(&space.height)
+        || width == 0
+        || height == 0
+        || i64::from(sx) + i64::from(width) - 1 > i64::from(i32::MAX)
+        || i64::from(sy) + i64::from(height) - 1 > i64::from(i32::MAX)
+    {
+        return Err("input coordinate space is invalid".into());
+    }
+    let map = |value: i32, logical: u32, origin: i32, native: u32| {
+        let offset = i64::from(value).clamp(0, i64::from(logical) - 1);
+        // Preserve both endpoints and native origin, including displays whose
+        // native coordinate unit is a point instead of a physical pixel.
+        (i64::from(origin) + offset * (i64::from(native) - 1) / (i64::from(logical) - 1)) as i32
+    };
+    Ok(MouseMoveEvent {
+        x: map(cursor.0, space.width, sx, width),
+        y: map(cursor.1, space.height, sy, height),
+    })
 }
 
 impl Drop for Injected<'_> {
@@ -117,27 +154,41 @@ fn outbound(event: InputEvent) -> InputMessage {
                 },
             }
         }
-        InputEvent::MouseMove(MouseMoveEvent { x, y }) => InputMessage::MouseMove { x, y },
+        InputEvent::MouseMove(MouseMoveEvent { x, y }) => InputMessage::MouseMove {
+            x,
+            y,
+            coordinate_space: None,
+        },
+        InputEvent::Scroll(event) => InputMessage::Scroll {
+            delta_x: event.delta_x,
+            delta_y: event.delta_y,
+            unit: match event.unit {
+                freesync_platform::ScrollUnit::Wheel => freesync_protocol::ScrollUnit::Wheel,
+                freesync_platform::ScrollUnit::Pixels => freesync_protocol::ScrollUnit::Pixels,
+            },
+        },
     }
 }
 
 struct Active {
+    source: LayoutDevice,
     target: LayoutDevice,
     sender: mpsc::Sender<SessionCommand>,
     direction: EdgeDirection,
     held: Held,
     anchor: (i32, i32),
     remote: (i32, i32),
+    motion_remainder: (i64, i64),
     context: u64,
     bounds: (i32, i32, u32, u32),
 }
 
-fn step_x(direction: EdgeDirection, prev: i32, delta: i32, width: i32) -> Option<i32> {
-    let x = prev.saturating_add(delta).clamp(0, width - 1);
+fn step_axis(direction: EdgeDirection, prev: i32, delta: i32, extent: i32) -> Option<i32> {
+    let value = prev.saturating_add(delta).clamp(0, extent - 1);
     match direction {
-        EdgeDirection::Right if x == 0 => None,
-        EdgeDirection::Left if x == width - 1 => None,
-        _ => Some(x),
+        EdgeDirection::Right | EdgeDirection::Down if value == 0 => None,
+        EdgeDirection::Left | EdgeDirection::Up if value == extent - 1 => None,
+        _ => Some(value),
     }
 }
 
@@ -152,22 +203,80 @@ impl Active {
     }
 
     fn advance(&mut self, core: &FreeSyncCore, cursor: (i32, i32)) -> bool {
-        let dx = cursor.0.saturating_sub(self.anchor.0);
-        let dy = cursor.1.saturating_sub(self.anchor.1);
-        if (dx, dy) == (0, 0) {
+        let raw_dx = cursor.0.saturating_sub(self.anchor.0);
+        let raw_dy = cursor.1.saturating_sub(self.anchor.1);
+        if (raw_dx, raw_dy) == (0, 0) {
             return true;
         }
+        let dx = scaled_motion(
+            raw_dx,
+            self.source.width,
+            self.bounds.2,
+            &mut self.motion_remainder.0,
+        );
+        let dy = scaled_motion(
+            raw_dy,
+            self.source.height,
+            self.bounds.3,
+            &mut self.motion_remainder.1,
+        );
         let (w, h) = (self.target.width as i32, self.target.height as i32);
-        let Some(x) = step_x(self.direction, self.remote.0, dx, w) else {
-            return false;
+        let (x, y) = match self.direction {
+            EdgeDirection::Left | EdgeDirection::Right => {
+                let Some(x) = step_axis(self.direction, self.remote.0, dx, w) else {
+                    return false;
+                };
+                (x, self.remote.1.saturating_add(dy).clamp(0, h - 1))
+            }
+            EdgeDirection::Up | EdgeDirection::Down => {
+                let Some(y) = step_axis(self.direction, self.remote.1, dy, h) else {
+                    return false;
+                };
+                (self.remote.0.saturating_add(dx).clamp(0, w - 1), y)
+            }
         };
         // Only guard the injected pixel. Logical motion must accumulate even
         // when the user moves back across the guard a single pixel at a time.
-        self.remote = (x, self.remote.1.saturating_add(dy).clamp(0, h - 1));
+        self.remote = (x, y);
         self.send(InputMessage::MouseMove {
             x: x.clamp(3, w - 4),
-            y: self.remote.1,
+            y: y.clamp(3, h - 4),
+            coordinate_space: Some(InputCoordinateSpace {
+                width: self.target.width,
+                height: self.target.height,
+            }),
         }) && core.warp_cursor(self.anchor.0, self.anchor.1).is_ok()
+    }
+
+    fn return_cursor(&self, bounds: (i32, i32, u32, u32)) -> (i32, i32) {
+        let (sx, sy, width, height) = bounds;
+        let map = |value: i64, origin: i32, logical: u32, physical_origin: i32, physical: u32| {
+            let offset = (value - i64::from(origin)).clamp(0, i64::from(logical) - 1);
+            let pixel = offset * i64::from(physical) / i64::from(logical);
+            physical_origin.saturating_add(pixel as i32)
+        };
+        match self.direction {
+            EdgeDirection::Left | EdgeDirection::Right => (
+                local_edge_anchor(sx, width, self.direction),
+                map(
+                    i64::from(self.target.y) + i64::from(self.remote.1),
+                    self.source.y,
+                    self.source.height,
+                    sy,
+                    height,
+                ),
+            ),
+            EdgeDirection::Up | EdgeDirection::Down => (
+                map(
+                    i64::from(self.target.x) + i64::from(self.remote.0),
+                    self.source.x,
+                    self.source.width,
+                    sx,
+                    width,
+                ),
+                local_edge_anchor(sy, height, self.direction),
+            ),
+        }
     }
 
     async fn finish(self) {
@@ -184,51 +293,114 @@ impl Active {
     }
 }
 
+fn scaled_motion(delta: i32, logical: u32, native: u32, remainder: &mut i64) -> i32 {
+    let numerator = i64::from(delta) * i64::from(logical) + *remainder;
+    let denominator = i64::from(native.max(1));
+    *remainder = numerator % denominator;
+    (numerator / denominator).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 fn select_target<'a>(
     layout: &'a ScreenLayout,
     local_id: &str,
     bounds: (i32, i32, u32, u32),
     cursor: (i32, i32),
-) -> Option<(EdgeDirection, &'a LayoutDevice, i32)> {
+) -> Option<(EdgeDirection, &'a LayoutDevice, (i32, i32))> {
     let (sx, sy, width, height) = bounds;
     let local = layout.devices.iter().find(|d| d.device_id == local_id)?;
     if !local.enabled
         || width < 20
+        || height < 20
         || width > i32::MAX as u32
+        || height > i32::MAX as u32
+        || !(16..=65_536).contains(&local.width)
+        || !(16..=65_536).contains(&local.height)
         || !(0..i64::from(width)).contains(&(i64::from(cursor.0) - i64::from(sx)))
         || !(0..i64::from(height)).contains(&(i64::from(cursor.1) - i64::from(sy)))
     {
         return None;
     }
+    let x = i64::from(local.x)
+        + (i64::from(cursor.0) - i64::from(sx)) * i64::from(local.width) / i64::from(width);
     let y = i64::from(local.y)
-        + i64::from(cursor.1.saturating_sub(sy)) * i64::from(local.height) / i64::from(height);
-    let direction = if cursor.0 >= sx.saturating_add(width as i32 - 2) {
-        EdgeDirection::Right
-    } else if cursor.0 <= sx.saturating_add(1) {
-        EdgeDirection::Left
-    } else {
-        return None;
-    };
-    let mut candidates = layout.devices.iter().filter(|d| {
-        let dy = y - i64::from(d.y);
-        d.enabled
-            && d.device_id != local_id
-            && dy >= 0
-            && dy < i64::from(d.height)
-            && (16..=65536).contains(&d.width)
-            && (16..=65536).contains(&d.height)
-            && match direction {
-                EdgeDirection::Right => {
-                    i64::from(d.x) == i64::from(local.x) + i64::from(local.width)
+        + (i64::from(cursor.1) - i64::from(sy)) * i64::from(local.height) / i64::from(height);
+    let edges = [
+        (
+            EdgeDirection::Right,
+            cursor.0 >= sx.saturating_add(width as i32 - 2),
+        ),
+        (EdgeDirection::Left, cursor.0 <= sx.saturating_add(1)),
+        (
+            EdgeDirection::Down,
+            cursor.1 >= sy.saturating_add(height as i32 - 2),
+        ),
+        (EdgeDirection::Up, cursor.1 <= sy.saturating_add(1)),
+    ];
+    let mut selected = None;
+    for (direction, at_edge) in edges {
+        if !at_edge {
+            continue;
+        }
+        for device in layout.devices.iter().filter(|d| {
+            d.enabled
+                && d.device_id != local_id
+                && (16..=65_536).contains(&d.width)
+                && (16..=65_536).contains(&d.height)
+        }) {
+            let entry = match direction {
+                EdgeDirection::Right | EdgeDirection::Left => {
+                    let aligned = match direction {
+                        EdgeDirection::Right => {
+                            i64::from(device.x) == i64::from(local.x) + i64::from(local.width)
+                        }
+                        _ => i64::from(device.x) + i64::from(device.width) == i64::from(local.x),
+                    };
+                    if !aligned
+                        || !(i64::from(device.y)..i64::from(device.y) + i64::from(device.height))
+                            .contains(&y)
+                    {
+                        continue;
+                    }
+                    (
+                        if matches!(direction, EdgeDirection::Right) {
+                            8
+                        } else {
+                            device.width as i32 - 8
+                        },
+                        (y - i64::from(device.y)) as i32,
+                    )
                 }
-                EdgeDirection::Left => i64::from(d.x) + i64::from(d.width) == i64::from(local.x),
+                EdgeDirection::Down | EdgeDirection::Up => {
+                    let aligned = match direction {
+                        EdgeDirection::Down => {
+                            i64::from(device.y) == i64::from(local.y) + i64::from(local.height)
+                        }
+                        _ => i64::from(device.y) + i64::from(device.height) == i64::from(local.y),
+                    };
+                    if !aligned
+                        || !(i64::from(device.x)..i64::from(device.x) + i64::from(device.width))
+                            .contains(&x)
+                    {
+                        continue;
+                    }
+                    (
+                        (x - i64::from(device.x)) as i32,
+                        if matches!(direction, EdgeDirection::Down) {
+                            8
+                        } else {
+                            device.height as i32 - 8
+                        },
+                    )
+                }
+            };
+            // A corner or overlapping edge must not choose a peer arbitrarily.
+            if selected.is_some() {
+                return None;
             }
-    });
-    let target = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
+            selected = Some((direction, device, entry));
+        }
     }
-    Some((direction, target, (y - i64::from(target.y)) as i32))
+    selected
 }
 
 impl SessionRegistry {
@@ -269,13 +441,25 @@ pub(super) async fn run_edge_switcher(
             })
         {
             listener = None;
+            core.set_input_capture_status(
+                false,
+                if sessions.is_paused() {
+                    "共享已暂停，恢复后自动启用键鼠监听"
+                } else {
+                    "连接设备并保存布局后启用键鼠监听"
+                },
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
         if listener.is_none() {
             match core.start_handoff_listener() {
-                Ok(pair) => listener = Some(pair),
+                Ok(pair) => {
+                    core.set_input_capture_status(true, "键鼠监听已就绪");
+                    listener = Some(pair);
+                }
                 Err(error) => {
+                    core.set_input_capture_status(false, format!("键鼠监听不可用 · {error}"));
                     warn!(%error,"edge handoff input listener unavailable");
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;
@@ -294,34 +478,37 @@ pub(super) async fn run_edge_switcher(
                 && core.platform().input.handoff_context().ok().flatten() == Some(current.context);
             let mut keep = same_desktop
                 && screen.devices.contains(&current.target)
-                && screen
-                    .devices
-                    .iter()
-                    .any(|d| d.device_id == local_device_id && d.enabled)
+                && screen.devices.contains(&current.source)
                 && sessions
                     .input_sender(&current.target.device_id)
                     .is_some_and(|sender| sender.same_channel(&current.sender))
                 && geometry
                     .as_ref()
                     .is_ok_and(|(_, cursor)| current.advance(&core, *cursor));
+            let mut listener_disconnected = false;
             while keep {
                 match events.try_recv() {
                     Ok(event) => keep = current.send(outbound(event)),
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => keep = false,
+                    Err(TryRecvError::Disconnected) => {
+                        core.set_input_capture_status(false, "键鼠监听已断开，正在重新启动");
+                        listener_disconnected = true;
+                        keep = false;
+                    }
                 }
             }
             if !keep {
                 enabled.store(false, Ordering::Release);
                 let previous = active.take().expect("active handoff");
                 needs_interior = !same_desktop;
-                if same_desktop && let Ok(((sx, sy, w, h), _)) = geometry {
-                    let _ = core.warp_cursor(
-                        local_edge_anchor(sx, w, previous.direction),
-                        sy.saturating_add(previous.remote.1.min(h.saturating_sub(1) as i32)),
-                    );
+                if same_desktop && let Ok((bounds, _)) = geometry {
+                    let (x, y) = previous.return_cursor(bounds);
+                    let _ = core.warp_cursor(x, y);
                 }
                 previous.finish().await;
+                if listener_disconnected {
+                    listener = None;
+                }
                 last = Some(Instant::now());
             }
             continue;
@@ -334,10 +521,13 @@ pub(super) async fn run_edge_switcher(
         };
         if needs_interior {
             let x = cursor.0.saturating_sub(bounds.0);
-            needs_interior = !(8..bounds.2 as i32 - 7).contains(&x);
+            let y = cursor.1.saturating_sub(bounds.1);
+            needs_interior =
+                !(8..bounds.2 as i32 - 7).contains(&x) || !(8..bounds.3 as i32 - 7).contains(&y);
             continue;
         }
-        let Some((direction, target, y)) = select_target(&screen, &local_device_id, bounds, cursor)
+        let Some((direction, target, (x, y))) =
+            select_target(&screen, &local_device_id, bounds, cursor)
         else {
             continue;
         };
@@ -355,31 +545,42 @@ pub(super) async fn run_edge_switcher(
         // A previous handoff must never leave events for the next peer.
         while events.try_recv().is_ok() {}
         if matches!(events.try_recv(), Err(TryRecvError::Disconnected)) {
+            core.set_input_capture_status(false, "键鼠监听已断开，正在重新启动");
             listener = None;
             continue;
         }
-        let x = match direction {
-            EdgeDirection::Right => 8,
-            EdgeDirection::Left => target.width as i32 - 8,
-        };
         let anchor = (
             bounds.0 + bounds.2 as i32 / 2,
             bounds.1 + bounds.3 as i32 / 2,
         );
         if sender
-            .try_send(SessionCommand::Input(InputMessage::MouseMove { x, y }))
+            .try_send(SessionCommand::Input(InputMessage::MouseMove {
+                x: x.clamp(3, target.width as i32 - 4),
+                y: y.clamp(3, target.height as i32 - 4),
+                coordinate_space: Some(InputCoordinateSpace {
+                    width: target.width,
+                    height: target.height,
+                }),
+            }))
             .is_err()
             || core.warp_cursor(anchor.0, anchor.1).is_err()
         {
             continue;
         }
         active = Some(Active {
+            source: screen
+                .devices
+                .iter()
+                .find(|d| d.device_id == local_device_id)
+                .expect("selected local layout")
+                .clone(),
             target: target.clone(),
             sender,
             direction,
             held: Held::default(),
             anchor,
             remote: (x, y),
+            motion_remainder: (0, 0),
             context,
             bounds,
         });
@@ -390,17 +591,238 @@ pub(super) async fn run_edge_switcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct DisplayInput {
+        bounds: (i32, i32, u32, u32),
+        recorded: freesync_platform::MockInputAdapter,
+    }
+
+    impl freesync_platform::InputAdapter for DisplayInput {
+        fn inject(&self, event: InputEvent) -> freesync_platform::PlatformResult<()> {
+            self.recorded.inject(event)
+        }
+        fn screen_bounds(&self) -> freesync_platform::PlatformResult<(i32, i32, u32, u32)> {
+            Ok(self.bounds)
+        }
+        fn warp_cursor(&self, _x: i32, _y: i32) -> freesync_platform::PlatformResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scroll_round_trips_to_platform_without_becoming_held_input() {
+        for unit in [
+            freesync_protocol::ScrollUnit::Wheel,
+            freesync_protocol::ScrollUnit::Pixels,
+        ] {
+            let message = InputMessage::Scroll {
+                delta_x: -30,
+                delta_y: 120,
+                unit,
+            };
+            assert_eq!(
+                outbound(map_input_message(message.clone()).unwrap()),
+                message
+            );
+            let mut held = Held::default();
+            held.observe(&message);
+            assert!(held.0.is_empty());
+        }
+        assert!(
+            map_input_message(InputMessage::Scroll {
+                delta_x: i32::MIN,
+                delta_y: 0,
+                unit: freesync_protocol::ScrollUnit::Wheel
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn primary_display_mapping_covers_full_native_extent_and_nonzero_origin() {
+        let space = InputCoordinateSpace {
+            width: 1920,
+            height: 1080,
+        };
+        for bounds in [
+            (0, 0, 2560, 1440),
+            (0, 0, 1512, 982),
+            (-1512, -400, 1512, 982),
+        ] {
+            for (cursor, expected) in [
+                ((0, 0), (bounds.0, bounds.1)),
+                (
+                    (1919, 1079),
+                    (
+                        bounds.0 + bounds.2 as i32 - 1,
+                        bounds.1 + bounds.3 as i32 - 1,
+                    ),
+                ),
+                (
+                    (i32::MIN, i32::MAX),
+                    (bounds.0, bounds.1 + bounds.3 as i32 - 1),
+                ),
+            ] {
+                let event = map_remote_cursor(cursor, space, bounds).unwrap();
+                assert_eq!((event.x, event.y), expected);
+            }
+        }
+        assert!(
+            map_remote_cursor(
+                (1, 1),
+                InputCoordinateSpace {
+                    width: 0,
+                    height: 1080
+                },
+                (0, 0, 2560, 1440)
+            )
+            .is_err()
+        );
+        assert!(map_remote_cursor((1, 1), space, (0, 0, 0, 1440)).is_err());
+        assert!(map_remote_cursor((1, 1), space, (i32::MAX, 0, 2560, 1440)).is_err());
+    }
+
+    #[test]
+    fn receiver_scales_declared_layout_units_and_preserves_legacy_native_coordinates() {
+        let input = Arc::new(DisplayInput {
+            bounds: (-300, 40, 2560, 1440),
+            recorded: freesync_platform::MockInputAdapter::default(),
+        });
+        let core = FreeSyncCore::new(
+            PlatformServices {
+                input: input.clone(),
+                ..PlatformServices::mock()
+            },
+            String::new(),
+        )
+        .unwrap();
+        let offers = FileOfferStore::new();
+        let mut injected = Injected::new(&core);
+        for coordinate_space in [
+            Some(InputCoordinateSpace {
+                width: 1920,
+                height: 1080,
+            }),
+            None,
+        ] {
+            injected
+                .receive(
+                    SessionFrame {
+                        channel: Channel::Input,
+                        message_type: 1,
+                        sequence: 1,
+                        payload: serde_json::to_vec(&BusinessMessage::Input(
+                            InputMessage::MouseMove {
+                                x: 1919,
+                                y: 1079,
+                                coordinate_space,
+                            },
+                        ))
+                        .unwrap(),
+                    },
+                    &offers,
+                    "peer",
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            input.recorded.events(),
+            [
+                InputEvent::MouseMove(MouseMoveEvent { x: 2259, y: 1479 }),
+                InputEvent::MouseMove(MouseMoveEvent { x: 1919, y: 1079 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn fractional_source_motion_accumulates_without_losing_slow_movement() {
+        for direction in [-1, 1] {
+            let mut remainder = 0;
+            let moved: i32 = (0..4)
+                .map(|_| scaled_motion(direction, 1920, 2560, &mut remainder))
+                .sum();
+            assert_eq!(moved, 3 * direction);
+            assert_eq!(remainder, 0);
+            let moved: i32 = (0..1512)
+                .map(|_| scaled_motion(direction, 1920, 1512, &mut remainder))
+                .sum();
+            assert_eq!(moved, 1920 * direction);
+            assert_eq!(remainder, 0);
+        }
+    }
+
+    #[test]
+    fn all_four_handoffs_send_declared_target_coordinate_space() {
+        let source = LayoutDevice {
+            device_id: "here".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            enabled: true,
+        };
+        let input = Arc::new(DisplayInput {
+            bounds: (0, 0, 2560, 1440),
+            recorded: freesync_platform::MockInputAdapter::default(),
+        });
+        let core = FreeSyncCore::new(
+            PlatformServices {
+                input,
+                ..PlatformServices::mock()
+            },
+            String::new(),
+        )
+        .unwrap();
+        for direction in [
+            EdgeDirection::Left,
+            EdgeDirection::Right,
+            EdgeDirection::Up,
+            EdgeDirection::Down,
+        ] {
+            let (sender, mut receiver) = mpsc::channel(8);
+            let mut active = Active {
+                source: source.clone(),
+                target: LayoutDevice {
+                    device_id: "peer".into(),
+                    ..source.clone()
+                },
+                sender,
+                direction,
+                held: Held::default(),
+                anchor: (1280, 720),
+                remote: (960, 540),
+                motion_remainder: (0, 0),
+                context: 1,
+                bounds: (0, 0, 2560, 1440),
+            };
+            assert!(active.advance(&core, (1284, 724)));
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                SessionCommand::Input(InputMessage::MouseMove {
+                    x: 963,
+                    y: 543,
+                    coordinate_space: Some(InputCoordinateSpace {
+                        width: 1920,
+                        height: 1080
+                    })
+                })
+            ));
+        }
+    }
+
     #[test]
     fn slow_return_accumulates_through_guard_pixels_on_both_sides() {
         for delta in [1, 2] {
             for (direction, mut x, dx) in [
                 (EdgeDirection::Right, 8, -delta),
                 (EdgeDirection::Left, 91, delta),
+                (EdgeDirection::Down, 8, -delta),
+                (EdgeDirection::Up, 91, delta),
             ] {
                 for _ in 1..8 / delta {
-                    x = step_x(direction, x, dx, 100).unwrap();
+                    x = step_axis(direction, x, dx, 100).unwrap();
                 }
-                assert_eq!(step_x(direction, x, dx, 100), None);
+                assert_eq!(step_axis(direction, x, dx, 100), None);
             }
         }
     }
@@ -511,7 +933,7 @@ mod tests {
         };
         let pick = |s: &ScreenLayout| {
             select_target(s, "here", (0, 0, 1512, 982), (1511, 491))
-                .map(|(_, d, y)| (d.device_id.clone(), y))
+                .map(|(_, d, (_, y))| (d.device_id.clone(), y))
         };
         assert_eq!(pick(&screen), Some(("peer".into(), 540)));
         for pos in [(1512, 491), (1511, -1), (1511, 982)] {
@@ -522,5 +944,75 @@ mod tests {
             ..peer
         });
         assert!(pick(&screen).is_none());
+    }
+
+    #[test]
+    fn vertical_edges_map_offsets_and_reject_corner_ambiguity() {
+        let here = LayoutDevice {
+            device_id: "here".into(),
+            x: -200,
+            y: -300,
+            width: 1920,
+            height: 1080,
+            enabled: true,
+        };
+        for (dy, cursor, expected_y) in [(-1080, (756, 0), 1072), (1080, (756, 981), 8)] {
+            let peer = LayoutDevice {
+                device_id: "peer".into(),
+                y: here.y + dy,
+                ..here.clone()
+            };
+            let mut screen = ScreenLayout {
+                devices: vec![here.clone(), peer],
+            };
+            let (_, picked, entry) =
+                select_target(&screen, "here", (0, 0, 1512, 982), cursor).unwrap();
+            assert_eq!(picked.device_id, "peer");
+            assert_eq!(entry, (960, expected_y));
+            screen.devices.push(LayoutDevice {
+                device_id: "right".into(),
+                x: here.x + 1920,
+                ..here.clone()
+            });
+            assert!(select_target(&screen, "here", (0, 0, 1512, 982), (1511, cursor.1)).is_none());
+        }
+    }
+
+    #[test]
+    fn return_cursor_respects_layout_scaling_and_all_four_edges() {
+        let source = LayoutDevice {
+            device_id: "here".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            enabled: true,
+        };
+        let (sender, _) = mpsc::channel(8);
+        for (direction, x, y, remote, expected) in [
+            (EdgeDirection::Right, 1920, 0, (0, 540), (1504, 491)),
+            (EdgeDirection::Left, -1920, 0, (1919, 540), (8, 491)),
+            (EdgeDirection::Down, 0, 1080, (960, 0), (756, 974)),
+            (EdgeDirection::Up, 0, -1080, (960, 1079), (756, 8)),
+        ] {
+            let active = Active {
+                source: source.clone(),
+                target: LayoutDevice {
+                    device_id: "peer".into(),
+                    x,
+                    y,
+                    ..source.clone()
+                },
+                sender: sender.clone(),
+                direction,
+                held: Held::default(),
+                anchor: (756, 491),
+                remote,
+                motion_remainder: (0, 0),
+                context: 1,
+                bounds: (0, 0, 1512, 982),
+            };
+            assert_eq!(active.return_cursor(active.bounds), expected);
+        }
     }
 }

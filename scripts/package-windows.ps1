@@ -15,6 +15,8 @@ if ($null -eq $CargoBin) {
 
 $BuildId = if ($env:FREESYNC_BUILD_ID) { $env:FREESYNC_BUILD_ID } else { [DateTime]::UtcNow.ToString("yyyyMMdd") }
 $OutDir = Join-Path $RootDir "dist\windows-x86_64-$BuildId"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RootDir "target" }
+$ReleaseDir = Join-Path $TargetDir "release"
 
 & $CargoBin build --locked --release --workspace
 if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
@@ -24,11 +26,13 @@ if (Test-Path $OutDir) {
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-Copy-Item "target\release\freesync-ui.exe" (Join-Path $OutDir "freesync-ui.exe")
-Copy-Item "target\release\freesyncd.exe" (Join-Path $OutDir "freesyncd.exe")
+Copy-Item (Join-Path $ReleaseDir "freesync-ui.exe") (Join-Path $OutDir "freesync-ui.exe")
+Copy-Item (Join-Path $ReleaseDir "freesyncd.exe") (Join-Path $OutDir "freesyncd.exe")
 Copy-Item "assets\freesync-icon-concept.png" (Join-Path $OutDir "FreeSync.png")
-Copy-Item "README.md", "docs\development-plan.md", "docs\windows-macos-acceptance.md", `
-    "docs\dual-device-acceptance-20261220.md", "scripts\Start-FreeSync.cmd" $OutDir
+Copy-Item "README.md", "LICENSE", "scripts\Start-FreeSync.cmd" $OutDir
+$DocsDir = Join-Path $OutDir "docs"
+New-Item -ItemType Directory -Force -Path $DocsDir | Out-Null
+Copy-Item "docs\*.md" $DocsDir
 
 $Archive = Join-Path $RootDir "dist\freesync-$BuildId-windows-x86_64.zip"
 if (Test-Path $Archive) {

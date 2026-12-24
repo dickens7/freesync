@@ -21,12 +21,13 @@ APP_DIR="$OUT_DIR/FreeSync.app"
 "$CARGO_BIN" build --locked --release --workspace
 
 rm -rf "$OUT_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$OUT_DIR/docs"
 cp target/release/freesync-ui "$OUT_DIR/freesync-ui"
 cp target/release/freesyncd "$OUT_DIR/freesyncd"
 cp target/release/freesync-ui "$APP_DIR/Contents/MacOS/FreeSync"
-cp README.md docs/development-plan.md docs/macos-input.md docs/windows-macos-acceptance.md \
-  docs/dual-device-acceptance-20261220.md scripts/Start-FreeSync.command "$OUT_DIR/"
+cp target/release/freesyncd "$APP_DIR/Contents/MacOS/freesyncd"
+cp README.md LICENSE scripts/Start-FreeSync.command "$OUT_DIR/"
+cp docs/*.md "$OUT_DIR/docs/"
 
 if [ -f assets/FreeSync.icns ]; then
   cp assets/FreeSync.icns "$APP_DIR/Contents/Resources/FreeSync.icns"
@@ -71,7 +72,7 @@ fi
 TAR_ARCHIVE="$ROOT_DIR/dist/freesync-$BUILD_ID-macos-$ARCH.tar.gz"
 ZIP_ARCHIVE="$ROOT_DIR/dist/freesync-$BUILD_ID-macos-$ARCH.zip"
 rm -f "$TAR_ARCHIVE" "$ZIP_ARCHIVE"
-tar -czf "$TAR_ARCHIVE" -C "$ROOT_DIR/dist" "$OUT_NAME"
+COPYFILE_DISABLE=1 tar -czf "$TAR_ARCHIVE" -C "$ROOT_DIR/dist" "$OUT_NAME"
 (cd "$ROOT_DIR/dist" && zip -qr "freesync-$BUILD_ID-macos-$ARCH.zip" "$OUT_NAME")
 
 echo "macOS package: $OUT_DIR"

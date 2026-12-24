@@ -6,6 +6,14 @@ pub(super) fn start() -> PlatformResult<(Receiver<InputEvent>, Arc<AtomicBool>)>
 }
 
 fn parse(line: &str) -> Option<InputEvent> {
+    if let Some(deltas) = line.strip_prefix("scroll ") {
+        let (x, y) = deltas.split_once(' ')?;
+        return Some(InputEvent::Scroll(crate::ScrollEvent {
+            delta_x: x.parse().ok()?,
+            delta_y: y.parse().ok()?,
+            unit: crate::ScrollUnit::Wheel,
+        }));
+    }
     let (code, down) = line.split_once(' ')?;
     let pressed = match down {
         "1" => true,
@@ -67,6 +75,22 @@ fn parse(line: &str) -> Option<InputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wheel_capture_keeps_signed_high_resolution_deltas_for_both_axes() {
+        for (line, x, y) in [("scroll 0 -120", 0, -120), ("scroll 30 0", 30, 0)] {
+            assert_eq!(
+                parse(line),
+                Some(InputEvent::Scroll(crate::ScrollEvent {
+                    delta_x: x,
+                    delta_y: y,
+                    unit: crate::ScrollUnit::Wheel
+                }))
+            );
+        }
+        assert!(parse("scroll invalid 120").is_none());
+        assert!(parse("scroll 0").is_none());
+    }
+
     #[test]
     fn decode_supported_handoff_events() {
         for key in 0..=255 {

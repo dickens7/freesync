@@ -38,8 +38,31 @@ pub(super) fn start_handoff() -> PlatformResult<(Receiver<InputEvent>, Arc<Atomi
             RightMouseUp,
             OtherMouseDown,
             OtherMouseUp,
+            ScrollWheel,
         ],
         |kind, event, enabled| {
+            if matches!(kind, ScrollWheel) {
+                let continuous = event
+                    .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
+                    != 0;
+                let (x_field, y_field) = if continuous {
+                    (
+                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                        EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+                    )
+                } else {
+                    (
+                        EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                        EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                    )
+                };
+                return scroll_event(
+                    event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
+                    event.get_integer_value_field(x_field),
+                    event.get_integer_value_field(y_field),
+                    continuous,
+                );
+            }
             let field = match kind {
                 KeyDown | KeyUp | FlagsChanged => EventField::KEYBOARD_EVENT_KEYCODE,
                 _ => EventField::MOUSE_EVENT_BUTTON_NUMBER,
@@ -64,6 +87,28 @@ pub(super) fn start_handoff() -> PlatformResult<(Receiver<InputEvent>, Arc<Atomi
             )
         },
     )
+}
+
+fn scroll_event(tag: i64, horizontal: i64, vertical: i64, continuous: bool) -> Option<InputEvent> {
+    if matches!(tag, REMOTE_INPUT | PASTE_REPLAY) {
+        return None;
+    }
+    let scale = if continuous { 1 } else { 120 };
+    let bounded = |delta: i64| {
+        delta
+            .saturating_mul(scale)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
+    let (delta_x, delta_y) = (bounded(horizontal.saturating_neg()), bounded(vertical));
+    (delta_x != 0 || delta_y != 0).then_some(InputEvent::Scroll(crate::ScrollEvent {
+        delta_x,
+        delta_y,
+        unit: if continuous {
+            crate::ScrollUnit::Pixels
+        } else {
+            crate::ScrollUnit::Wheel
+        },
+    }))
 }
 
 pub(super) fn start_paste() -> PlatformResult<(Receiver<()>, Arc<AtomicBool>)> {
@@ -261,6 +306,26 @@ mod tests {
             key: key.to_owned(),
             pressed,
         }))
+    }
+
+    #[test]
+    fn wheel_and_trackpad_capture_preserve_axes_units_and_do_not_reenter_capture() {
+        for (continuous, x, y, expected_x, expected_y, unit) in [
+            (false, 1, -2, -120, -240, crate::ScrollUnit::Wheel),
+            (true, -3, 5, 3, 5, crate::ScrollUnit::Pixels),
+        ] {
+            assert_eq!(
+                scroll_event(0, x, y, continuous),
+                Some(InputEvent::Scroll(crate::ScrollEvent {
+                    delta_x: expected_x,
+                    delta_y: expected_y,
+                    unit
+                }))
+            );
+            assert!(scroll_event(REMOTE_INPUT, x, y, continuous).is_none());
+            assert!(scroll_event(PASTE_REPLAY, x, y, continuous).is_none());
+        }
+        assert!(scroll_event(0, 0, 0, true).is_none());
     }
 
     #[test]

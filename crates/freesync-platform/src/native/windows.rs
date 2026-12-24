@@ -72,6 +72,19 @@ impl InputAdapter for WindowsInputAdapter {
                 };
                 format!("button {down} {data}")
             }
+            InputEvent::Scroll(event) => {
+                let scale = match event.unit {
+                    crate::ScrollUnit::Wheel => 1,
+                    // Preserve precision as fractional WHEEL_DELTA values.
+                    // Forty logical pixels correspond to one wheel step.
+                    crate::ScrollUnit::Pixels => 3,
+                };
+                format!(
+                    "scroll {} {}",
+                    event.delta_x.saturating_mul(scale),
+                    event.delta_y.saturating_mul(scale)
+                )
+            }
         };
         worker::input(&request).map(|_| ())
     }
@@ -100,18 +113,25 @@ impl InputAdapter for WindowsInputAdapter {
 
     fn screen_bounds(&self) -> PlatformResult<(i32, i32, u32, u32)> {
         let text = worker::input("screen")?;
-        let Some((width, height)) = text.trim().split_once(',') else {
+        let parts: Vec<_> = text.trim().split(',').collect();
+        let [x, y, width, height] = parts.as_slice() else {
             return Err(PlatformError::Unsupported(
                 "Windows screen bounds are unavailable".to_owned(),
             ));
         };
+        let x = x.trim().parse().map_err(|_| {
+            PlatformError::Unsupported("Windows screen X origin is invalid".to_owned())
+        })?;
+        let y = y.trim().parse().map_err(|_| {
+            PlatformError::Unsupported("Windows screen Y origin is invalid".to_owned())
+        })?;
         let width = width.trim().parse().map_err(|_| {
             PlatformError::Unsupported("Windows screen width is invalid".to_owned())
         })?;
         let height = height.trim().parse().map_err(|_| {
             PlatformError::Unsupported("Windows screen height is invalid".to_owned())
         })?;
-        Ok((0, 0, width, height))
+        Ok((x, y, width, height))
     }
 
     fn replay_paste(&self) -> PlatformResult<()> {

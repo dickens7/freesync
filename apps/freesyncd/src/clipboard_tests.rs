@@ -1,6 +1,7 @@
 use super::*;
 use freesync_identity::{DeviceIdentity, TrustedDevice};
 use freesync_platform::{InputAdapter, MockFilesystemAdapter, PlatformResult};
+use freesync_protocol::{TransferDirection, TransferState};
 use freesync_session::accept as accept_session;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as sync_channel;
@@ -32,7 +33,7 @@ impl InputAdapter for PasteInput {
     }
 }
 
-async fn wait_for(condition: impl Fn() -> bool) {
+pub(super) async fn wait_for(condition: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -50,7 +51,9 @@ fn trusted(identity: &DeviceIdentity) -> TrustedDevice {
     }
 }
 
-async fn tls_pair(directory: &Path) -> (Session, Session, TrustStore, TrustStore, SocketAddr) {
+pub(super) async fn tls_pair(
+    directory: &Path,
+) -> (Session, Session, TrustStore, TrustStore, SocketAddr) {
     let source = DeviceIdentity::generate().unwrap();
     let target = DeviceIdentity::generate().unwrap();
     let source_trust = TrustStore::new(directory.join("source.json"));
@@ -95,10 +98,12 @@ async fn remote_paste_requests_content_from_the_source_over_tls() {
         ..PlatformServices::mock()
     };
     let target_core = Arc::new(FreeSyncCore::new(platform, "Target".into()).unwrap());
+    let source_core =
+        Arc::new(FreeSyncCore::new(PlatformServices::mock(), "Source".into()).unwrap());
     let sender = tokio::spawn(run_authenticated_session(
         client,
         address,
-        Arc::new(FreeSyncCore::new(PlatformServices::mock(), "Source".into()).unwrap()),
+        source_core.clone(),
         source_trust,
         source_sessions.clone(),
         Arc::default(),
@@ -142,6 +147,15 @@ async fn remote_paste_requests_content_from_the_source_over_tls() {
     assert!(target_offers.remote_clipboard_offers().is_empty());
     assert_eq!(target_state.poll(&target_core, &target_offers), None);
     assert_eq!(target_state.poll(&target_core, &target_offers), None);
+    let history = target_core.transfer_tracker().all();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].state, TransferState::Ready);
+    assert_eq!(history[0].direction, TransferDirection::Incoming);
+    assert_eq!(history[0].completed_bytes, history[0].total_bytes);
+    assert_eq!(
+        source_core.transfer_tracker().all()[0].state,
+        TransferState::Completed
+    );
 
     // IPC requests populate the clipboard without synthesizing a keystroke.
     let image_path = directory.join("source.png");
@@ -171,6 +185,12 @@ async fn remote_paste_requests_content_from_the_source_over_tls() {
     assert_eq!(target_core.read_clipboard().unwrap(), Some(image.clone()));
     assert_eq!(input.replays.load(Ordering::Relaxed), 1);
     assert_eq!(target_state.poll(&target_core, &target_offers), None);
+    let image_history = target_core.transfer_tracker().all();
+    assert_eq!(image_history[0].state, TransferState::Ready);
+    assert_eq!(
+        image_history[0].completed_bytes,
+        (TRANSFER_CHUNK_SIZE + 3) as u64
+    );
 
     // Removing the second file cancels a partially delivered batch. The
     // previous clipboard must survive, and the session must remain usable.
@@ -196,6 +216,20 @@ async fn remote_paste_requests_content_from_the_source_over_tls() {
     let transfers = target_core.default_transfer_directory().unwrap();
     assert_eq!(std::fs::read_dir(&transfers).unwrap().count(), 0);
     assert_eq!(target_sessions.all().len(), 1);
+    assert!(
+        target_core
+            .transfer_tracker()
+            .all()
+            .iter()
+            .any(|item| item.state == TransferState::Cancelled)
+    );
+    assert!(
+        source_core
+            .transfer_tracker()
+            .all()
+            .iter()
+            .any(|item| item.state == TransferState::Failed)
+    );
 
     std::fs::write(&files[1].path, b"more").unwrap();
     let (id, kind) = source_offers.register_local(files);
@@ -212,6 +246,13 @@ async fn remote_paste_requests_content_from_the_source_over_tls() {
     assert_eq!(std::fs::read(&received[1].path).unwrap(), b"more");
     assert_eq!(target_state.poll(&target_core, &target_offers), None);
     assert!(target_offers.remote_offers().is_empty());
+    let history = target_core.transfer_tracker().all();
+    assert!(
+        history
+            .iter()
+            .take(2)
+            .all(|item| item.state == TransferState::Ready && item.completed_bytes == 4)
+    );
     sender.abort();
     receiver.abort();
     routing.abort();
@@ -364,10 +405,12 @@ async fn large_paste_services_key_releases_heartbeats_and_cancellation_mid_strea
         name: "large.bin".into(),
         size,
     }]);
+    let source_core =
+        Arc::new(FreeSyncCore::new(PlatformServices::mock(), "Source".into()).unwrap());
     let task = tokio::spawn(run_authenticated_session(
         sender,
         address,
-        Arc::new(FreeSyncCore::new(PlatformServices::mock(), "Source".into()).unwrap()),
+        source_core.clone(),
         trust,
         sessions.clone(),
         Arc::default(),
@@ -469,6 +512,10 @@ async fn large_paste_services_key_releases_heartbeats_and_cancellation_mid_strea
     })
     .await
     .expect("release, heartbeat or cancellation starved behind file data");
+    let history = source_core.transfer_tracker().all();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].state, TransferState::Cancelled);
+    assert!(history[0].completed_bytes > 0 && history[0].completed_bytes < size);
     drop(peer);
     task.await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
@@ -715,6 +762,14 @@ async fn local_publication_failure_keeps_authenticated_session_and_next_paste() 
         wait_for(|| offers.remote_offers().is_empty()).await;
         assert_eq!(sessions.all()[0].session_id, session);
         if id == "fail" {
+            let entry = core
+                .transfer_tracker()
+                .all()
+                .into_iter()
+                .find(|item| item.transfer_id == id)
+                .unwrap();
+            assert_eq!(entry.state, TransferState::Failed);
+            assert!(entry.error.is_some());
             assert!(core.read_clipboard().unwrap().is_none());
             assert_eq!(std::fs::read_dir(&transfers).unwrap().count(), 0);
             peer.send(Channel::Heartbeat, 1, &[]).await.unwrap();
@@ -729,6 +784,13 @@ async fn local_publication_failure_keeps_authenticated_session_and_next_paste() 
             .await
             .unwrap();
         } else {
+            let entry = core
+                .transfer_tracker()
+                .all()
+                .into_iter()
+                .find(|item| item.transfer_id == id)
+                .unwrap();
+            assert_eq!(entry.state, TransferState::Ready);
             let Some(ClipboardContent::Files(files)) = core.read_clipboard().unwrap() else {
                 panic!("retry did not reach clipboard");
             };
@@ -736,6 +798,137 @@ async fn local_publication_failure_keeps_authenticated_session_and_next_paste() 
             assert!(files[0].path.exists());
         }
     }
+    drop(peer);
+    task.await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn user_cancels_incoming_transfer_and_late_frames_do_not_break_the_next_transfer() {
+    let directory = std::env::temp_dir().join(format!("freesync-cancel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (mut peer, target, _, trust, address) = tls_pair(&directory).await;
+    let sessions = Arc::new(SessionRegistry::new());
+    let offers = Arc::new(FileOfferStore::new());
+    let core = Arc::new(
+        FreeSyncCore::new(
+            PlatformServices {
+                filesystem: Arc::new(MockFilesystemAdapter::new(directory.clone())),
+                ..PlatformServices::mock()
+            },
+            "Target".into(),
+        )
+        .unwrap(),
+    );
+    let transfers = core.default_transfer_directory().unwrap();
+    let session = target.peer().session_id.clone();
+    let task = tokio::spawn(run_authenticated_session(
+        target,
+        address,
+        core.clone(),
+        trust,
+        sessions.clone(),
+        Arc::default(),
+        offers,
+    ));
+    wait_for(|| !sessions.all().is_empty()).await;
+    for id in ["cancelled", "retry"] {
+        send_message(
+            &mut peer,
+            Channel::File,
+            BusinessMessage::File(FileMessage::Begin {
+                transfer_id: id.into(),
+                file_name: format!("{id}.bin"),
+                total_size: 4,
+                offer_id: None,
+                file_index: 0,
+                file_count: 1,
+                paste_after: false,
+            }),
+        )
+        .await;
+        let part = transfers.join(format!(".freesync-{id}.part"));
+        wait_for(|| part.exists()).await;
+        if id == "cancelled" {
+            assert!(
+                activity::request_cancel(
+                    &sessions,
+                    &session,
+                    id.into(),
+                    TransferDirection::Outgoing
+                )
+                .await
+                .is_err()
+            );
+            activity::request_cancel(&sessions, &session, id.into(), TransferDirection::Incoming)
+                .await
+                .unwrap();
+            assert!(!part.exists());
+            assert_eq!(
+                core.transfer_tracker().all()[0].state,
+                TransferState::Cancelled
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = peer.receive().await.unwrap();
+                    if frame.channel == Channel::Heartbeat {
+                        if frame.message_type == 1 {
+                            peer.send(Channel::Heartbeat, 2, &[]).await.unwrap();
+                        }
+                        continue;
+                    }
+                    if matches!(decode_business(frame, peer.peer().binary_file_chunks).unwrap(),
+                        BusinessMessage::File(FileMessage::Cancel { transfer_id, .. }) if transfer_id == id
+                    ) {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+        }
+        // Bytes already queued on the sender may arrive after cancellation.
+        send_message(
+            &mut peer,
+            Channel::File,
+            BusinessMessage::File(FileMessage::Chunk {
+                transfer_id: id.into(),
+                offset: 0,
+                data: b"data".to_vec(),
+            }),
+        )
+        .await;
+        send_message(
+            &mut peer,
+            Channel::File,
+            BusinessMessage::File(FileMessage::End {
+                transfer_id: id.into(),
+            }),
+        )
+        .await;
+        if id == "retry" {
+            wait_for(|| {
+                core.transfer_tracker()
+                    .all()
+                    .iter()
+                    .any(|item| item.transfer_id == id && item.state == TransferState::Completed)
+            })
+            .await;
+            assert_eq!(std::fs::read(transfers.join("retry.bin")).unwrap(), b"data");
+            assert!(
+                activity::request_cancel(
+                    &sessions,
+                    &session,
+                    id.into(),
+                    TransferDirection::Incoming
+                )
+                .await
+                .unwrap_err()
+                .contains("传输已结束")
+            );
+        }
+    }
+    assert_eq!(sessions.all().len(), 1);
+    assert!(!transfers.join("cancelled.bin").exists());
+    assert_eq!(std::fs::read_dir(&transfers).unwrap().count(), 1);
     drop(peer);
     task.await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();

@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub pairing_port: u16,
     #[serde(default = "default_session_port")]
     pub session_port: u16,
+    #[serde(default)]
+    pub sharing_paused: bool,
 }
 
 impl AppConfig {
@@ -53,6 +55,7 @@ impl Default for AppConfig {
             log_filter: default_log_filter(),
             pairing_port: default_pairing_port(),
             session_port: default_session_port(),
+            sharing_paused: false,
         }
     }
 }
@@ -83,6 +86,10 @@ pub fn save(config: &AppConfig) -> io::Result<()> {
 
 pub fn config_path() -> io::Result<PathBuf> {
     Ok(config_root()?.join(CONFIG_FILE_NAME))
+}
+
+pub fn screen_layout_path() -> io::Result<PathBuf> {
+    Ok(config_root()?.join("screen-layout.json"))
 }
 
 pub fn log_dir() -> io::Result<PathBuf> {

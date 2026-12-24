@@ -67,6 +67,10 @@ pub(super) fn start_hook<T: Send + 'static>(
                         let Some(enabled) = owner.upgrade() else {
                             break;
                         };
+                        if line == "released" {
+                            enabled.store(false, Ordering::Release);
+                            continue;
+                        }
                         if enabled.load(Ordering::Acquire)
                             && let Some(event) = parse(line)
                             && sender.try_send(event).is_err()
