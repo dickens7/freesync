@@ -2,6 +2,41 @@ use super::*;
 use freesync_protocol::{InputCoordinateSpace, LayoutDevice};
 use std::sync::{atomic::Ordering, mpsc::TryRecvError};
 
+// Count movement samples only. Diagnostics never retain keys, buttons or cursor positions.
+struct MotionDiagnostics {
+    reported_at: Instant,
+    samples: u64,
+    moving: u64,
+}
+
+impl Default for MotionDiagnostics {
+    fn default() -> Self {
+        Self {
+            reported_at: Instant::now(),
+            samples: 0,
+            moving: 0,
+        }
+    }
+}
+
+impl MotionDiagnostics {
+    fn sample(&mut self, moving: bool, side: &'static str) {
+        self.samples += 1;
+        self.moving += u64::from(moving);
+        if self.reported_at.elapsed() >= Duration::from_secs(1) {
+            tracing::debug!(
+                side,
+                samples = self.samples,
+                moving = self.moving,
+                "handoff motion samples"
+            );
+            self.reported_at = Instant::now();
+            self.samples = 0;
+            self.moving = 0;
+        }
+    }
+}
+
 /// Remember releases, not keystroke history. Auto-repeat produces a single release.
 #[derive(Default)]
 struct Held(Vec<InputMessage>);
@@ -38,6 +73,7 @@ pub(super) struct Injected<'a> {
     core: &'a FreeSyncCore,
     held: Held,
     consuming_v: bool,
+    motion: MotionDiagnostics,
 }
 
 impl<'a> Injected<'a> {
@@ -46,6 +82,7 @@ impl<'a> Injected<'a> {
             core,
             held: Held::default(),
             consuming_v: false,
+            motion: MotionDiagnostics::default(),
         }
     }
 
@@ -90,7 +127,7 @@ impl<'a> Injected<'a> {
                 x,
                 y,
                 coordinate_space: Some(space),
-            } => InputEvent::MouseMove(map_remote_cursor(
+            } => InputEvent::MouseMove(map_handoff_cursor(
                 (*x, *y),
                 *space,
                 self.core.screen_bounds().map_err(|e| e.to_string())?,
@@ -98,6 +135,9 @@ impl<'a> Injected<'a> {
             _ => map_input_message(message.clone())?,
         };
         self.core.inject_input(event).map_err(|e| e.to_string())?;
+        if matches!(message, InputMessage::MouseMove { .. }) {
+            self.motion.sample(true, "receiver");
+        }
         self.held.observe(&message);
         Ok(None)
     }
@@ -127,6 +167,27 @@ fn map_remote_cursor(
     Ok(MouseMoveEvent {
         x: map(cursor.0, space.width, sx, width),
         y: map(cursor.1, space.height, sy, height),
+    })
+}
+
+fn map_handoff_cursor(
+    cursor: (i32, i32),
+    space: InputCoordinateSpace,
+    bounds: (i32, i32, u32, u32),
+) -> Result<MouseMoveEvent, String> {
+    let mapped = map_remote_cursor(cursor, space, bounds)?;
+    let interior = |value: i32, origin: i32, extent: u32| {
+        let first = i64::from(origin);
+        let last = first + i64::from(extent) - 1;
+        let inset = 3.min((last - first) / 2);
+        i64::from(value).clamp(first + inset, last - inset) as i32
+    };
+    // Layout pixels can shrink below the receiver's edge trigger after scaling.
+    // Keep the guard in native coordinates so only the source decides when the
+    // handoff returns. Tiny displays retain the largest symmetric interior.
+    Ok(MouseMoveEvent {
+        x: interior(mapped.x, bounds.0, bounds.2),
+        y: interior(mapped.y, bounds.1, bounds.3),
     })
 }
 
@@ -181,6 +242,7 @@ struct Active {
     motion_remainder: (i64, i64),
     context: u64,
     bounds: (i32, i32, u32, u32),
+    motion: MotionDiagnostics,
 }
 
 fn step_axis(direction: EdgeDirection, prev: i32, delta: i32, extent: i32) -> Option<i32> {
@@ -195,6 +257,7 @@ fn step_axis(direction: EdgeDirection, prev: i32, delta: i32, extent: i32) -> Op
 impl Active {
     fn send(&mut self, message: InputMessage) -> bool {
         let Ok(permit) = self.sender.try_reserve() else {
+            warn!("handoff input queue unavailable; returning control");
             return false;
         };
         self.held.observe(&message);
@@ -205,6 +268,7 @@ impl Active {
     fn advance(&mut self, core: &FreeSyncCore, cursor: (i32, i32)) -> bool {
         let raw_dx = cursor.0.saturating_sub(self.anchor.0);
         let raw_dy = cursor.1.saturating_sub(self.anchor.1);
+        self.motion.sample((raw_dx, raw_dy) != (0, 0), "source");
         if (raw_dx, raw_dy) == (0, 0) {
             return true;
         }
@@ -224,12 +288,14 @@ impl Active {
         let (x, y) = match self.direction {
             EdgeDirection::Left | EdgeDirection::Right => {
                 let Some(x) = step_axis(self.direction, self.remote.0, dx, w) else {
+                    info!("handoff return boundary reached");
                     return false;
                 };
                 (x, self.remote.1.saturating_add(dy).clamp(0, h - 1))
             }
             EdgeDirection::Up | EdgeDirection::Down => {
                 let Some(y) = step_axis(self.direction, self.remote.1, dy, h) else {
+                    info!("handoff return boundary reached");
                     return false;
                 };
                 (self.remote.0.saturating_add(dx).clamp(0, w - 1), y)
@@ -238,14 +304,21 @@ impl Active {
         // Only guard the injected pixel. Logical motion must accumulate even
         // when the user moves back across the guard a single pixel at a time.
         self.remote = (x, y);
-        self.send(InputMessage::MouseMove {
+        if !self.send(InputMessage::MouseMove {
             x: x.clamp(3, w - 4),
             y: y.clamp(3, h - 4),
             coordinate_space: Some(InputCoordinateSpace {
                 width: self.target.width,
                 height: self.target.height,
             }),
-        }) && core.warp_cursor(self.anchor.0, self.anchor.1).is_ok()
+        }) {
+            return false;
+        }
+        if let Err(error) = core.warp_cursor(self.anchor.0, self.anchor.1) {
+            warn!(%error, "handoff cursor recenter failed");
+            return false;
+        }
+        true
     }
 
     fn return_cursor(&self, bounds: (i32, i32, u32, u32)) -> (i32, i32) {
@@ -430,6 +503,7 @@ pub(super) async fn run_edge_switcher(
     let mut active: Option<Active> = None;
     let mut needs_interior = false;
     let mut last: Option<Instant> = None;
+    let mut last_start_warning: Option<Instant> = None;
     loop {
         ticker.tick().await;
         let screen = layout.lock().expect("screen layout mutex poisoned").clone();
@@ -471,17 +545,24 @@ pub(super) async fn run_edge_switcher(
             .screen_bounds()
             .and_then(|bounds| core.cursor_position().map(|pos| (bounds, pos)));
         if let Some(current) = active.as_mut() {
-            let same_desktop = enabled.load(Ordering::Acquire)
-                && geometry
-                    .as_ref()
-                    .is_ok_and(|(bounds, _)| *bounds == current.bounds)
-                && core.platform().input.handoff_context().ok().flatten() == Some(current.context);
+            let listener_enabled = enabled.load(Ordering::Acquire);
+            let geometry_matches = geometry
+                .as_ref()
+                .is_ok_and(|(bounds, _)| *bounds == current.bounds);
+            // Preserve fail-open short-circuiting. Querying the Windows helper
+            // after capture or geometry fails could delay remote key releases.
+            let context_matches = (listener_enabled && geometry_matches).then(|| {
+                core.platform().input.handoff_context().ok().flatten() == Some(current.context)
+            });
+            let same_desktop = context_matches == Some(true);
+            let layout_matches = screen.devices.contains(&current.target)
+                && screen.devices.contains(&current.source);
+            let session_matches = sessions
+                .input_sender(&current.target.device_id)
+                .is_some_and(|sender| sender.same_channel(&current.sender));
             let mut keep = same_desktop
-                && screen.devices.contains(&current.target)
-                && screen.devices.contains(&current.source)
-                && sessions
-                    .input_sender(&current.target.device_id)
-                    .is_some_and(|sender| sender.same_channel(&current.sender))
+                && layout_matches
+                && session_matches
                 && geometry
                     .as_ref()
                     .is_ok_and(|(_, cursor)| current.advance(&core, *cursor));
@@ -498,6 +579,12 @@ pub(super) async fn run_edge_switcher(
                 }
             }
             if !keep {
+                info!(
+                    peer = %current.target.device_id,
+                    listener_enabled, geometry_matches, ?context_matches,
+                    layout_matches, session_matches, listener_disconnected,
+                    "edge handoff ended"
+                );
                 enabled.store(false, Ordering::Release);
                 let previous = active.take().expect("active handoff");
                 needs_interior = !same_desktop;
@@ -553,20 +640,31 @@ pub(super) async fn run_edge_switcher(
             bounds.0 + bounds.2 as i32 / 2,
             bounds.1 + bounds.3 as i32 / 2,
         );
-        if sender
-            .try_send(SessionCommand::Input(InputMessage::MouseMove {
-                x: x.clamp(3, target.width as i32 - 4),
-                y: y.clamp(3, target.height as i32 - 4),
-                coordinate_space: Some(InputCoordinateSpace {
-                    width: target.width,
-                    height: target.height,
-                }),
-            }))
-            .is_err()
-            || core.warp_cursor(anchor.0, anchor.1).is_err()
-        {
+        if let Err(error) = sender.try_send(SessionCommand::Input(InputMessage::MouseMove {
+            x: x.clamp(3, target.width as i32 - 4),
+            y: y.clamp(3, target.height as i32 - 4),
+            coordinate_space: Some(InputCoordinateSpace {
+                width: target.width,
+                height: target.height,
+            }),
+        })) {
+            if last_start_warning.is_none_or(|when| when.elapsed() >= Duration::from_secs(3)) {
+                warn!(%error, "handoff initial input queue unavailable");
+                last_start_warning = Some(Instant::now());
+            }
             continue;
         }
+        if let Err(error) = core.warp_cursor(anchor.0, anchor.1) {
+            if last_start_warning.is_none_or(|when| when.elapsed() >= Duration::from_secs(3)) {
+                warn!(%error, "handoff initial cursor recenter failed");
+                last_start_warning = Some(Instant::now());
+            }
+            continue;
+        }
+        info!(peer = %target.device_id, ?direction,
+            native_width = bounds.2, native_height = bounds.3,
+            target_width = target.width, target_height = target.height,
+            "edge handoff started");
         active = Some(Active {
             source: screen
                 .devices
@@ -583,6 +681,7 @@ pub(super) async fn run_edge_switcher(
             motion_remainder: (0, 0),
             context,
             bounds,
+            motion: MotionDiagnostics::default(),
         });
         enabled.store(true, Ordering::Release);
     }
@@ -683,6 +782,97 @@ mod tests {
     }
 
     #[test]
+    fn scaled_handoff_guard_cannot_start_a_return_handoff_on_the_receiver() {
+        let space = InputCoordinateSpace {
+            width: 1920,
+            height: 1080,
+        };
+        let local = LayoutDevice {
+            device_id: "receiver".into(),
+            x: 0,
+            y: 0,
+            width: space.width,
+            height: space.height,
+            enabled: true,
+        };
+        // The old logical guard lands in the native edge trigger on a smaller
+        // Windows desktop, before the source's return state reaches zero.
+        let raw = map_remote_cursor((3, 540), space, (0, 0, 1008, 623)).unwrap();
+        assert_eq!(raw.x, 1);
+        for bounds in [
+            (0, 0, 1008, 623),
+            (0, 0, 1512, 982),
+            (0, 0, 2560, 1440),
+            (-1512, -400, 1512, 982),
+            (500, -300, 1008, 623),
+        ] {
+            for (peer_x, peer_y, cursor) in [
+                (-1920, 0, (3, 540)),
+                (1920, 0, (1916, 540)),
+                (0, -1080, (960, 3)),
+                (0, 1080, (960, 1076)),
+            ] {
+                let screen = ScreenLayout {
+                    devices: vec![
+                        local.clone(),
+                        LayoutDevice {
+                            device_id: "source".into(),
+                            x: peer_x,
+                            y: peer_y,
+                            ..local.clone()
+                        },
+                    ],
+                };
+                if bounds.2 == 1008 && peer_x == -1920 {
+                    let raw = map_remote_cursor(cursor, space, bounds).unwrap();
+                    assert!(select_target(&screen, "receiver", bounds, (raw.x, raw.y)).is_some());
+                }
+                let mapped = map_handoff_cursor(cursor, space, bounds).unwrap();
+                assert!(
+                    select_target(&screen, "receiver", bounds, (mapped.x, mapped.y)).is_none(),
+                    "receiver must not return control for {cursor:?} on {bounds:?}"
+                );
+                assert!((bounds.0 + 3..=bounds.0 + bounds.2 as i32 - 4).contains(&mapped.x));
+                assert!((bounds.1 + 3..=bounds.1 + bounds.3 as i32 - 4).contains(&mapped.y));
+            }
+        }
+    }
+
+    #[test]
+    fn native_handoff_guard_preserves_an_interior_for_tiny_displays() {
+        let space = InputCoordinateSpace {
+            width: 1920,
+            height: 1080,
+        };
+        for width in 1..=8 {
+            for height in 1..=8 {
+                let bounds = (-10, 20, width, height);
+                let inset_x = 3.min((width as i32 - 1) / 2);
+                let inset_y = 3.min((height as i32 - 1) / 2);
+                let first = map_handoff_cursor((i32::MIN, i32::MIN), space, bounds).unwrap();
+                let last = map_handoff_cursor((i32::MAX, i32::MAX), space, bounds).unwrap();
+                assert_eq!((first.x, first.y), (-10 + inset_x, 20 + inset_y));
+                assert_eq!(
+                    (last.x, last.y),
+                    (
+                        -10 + width as i32 - 1 - inset_x,
+                        20 + height as i32 - 1 - inset_y
+                    )
+                );
+            }
+        }
+        for bounds in [
+            (i32::MIN, i32::MIN, 20, 20),
+            (i32::MAX - 19, i32::MAX - 19, 20, 20),
+        ] {
+            assert!(map_handoff_cursor((0, 0), space, bounds).is_ok());
+            assert!(map_handoff_cursor((1919, 1079), space, bounds).is_ok());
+        }
+        assert!(map_handoff_cursor((0, 0), space, (0, 0, 0, 1)).is_err());
+        assert!(map_handoff_cursor((0, 0), space, (0, 0, 1, 0)).is_err());
+    }
+
+    #[test]
     fn receiver_scales_declared_layout_units_and_preserves_legacy_native_coordinates() {
         let input = Arc::new(DisplayInput {
             bounds: (-300, 40, 2560, 1440),
@@ -728,7 +918,7 @@ mod tests {
         assert_eq!(
             input.recorded.events(),
             [
-                InputEvent::MouseMove(MouseMoveEvent { x: 2259, y: 1479 }),
+                InputEvent::MouseMove(MouseMoveEvent { x: 2256, y: 1476 }),
                 InputEvent::MouseMove(MouseMoveEvent { x: 1919, y: 1079 }),
             ]
         );
@@ -794,6 +984,7 @@ mod tests {
                 motion_remainder: (0, 0),
                 context: 1,
                 bounds: (0, 0, 2560, 1440),
+                motion: MotionDiagnostics::default(),
             };
             assert!(active.advance(&core, (1284, 724)));
             assert!(matches!(
@@ -1011,6 +1202,7 @@ mod tests {
                 motion_remainder: (0, 0),
                 context: 1,
                 bounds: (0, 0, 1512, 982),
+                motion: MotionDiagnostics::default(),
             };
             assert_eq!(active.return_cursor(active.bounds), expected);
         }
