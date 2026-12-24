@@ -166,7 +166,9 @@ function Open-LifecycleClient {
     try {
         $connection = $socket.ConnectAsync('127.0.0.1', $port)
         if (-not $connection.Wait(2000)) { throw 'The loopback IPC connection timed out.' }
-        $connection.GetAwaiter().GetResult()
+        # Framework can expose VoidTaskResult through PowerShell's success stream.
+        # Return only the client object from this function.
+        $null = $connection.GetAwaiter().GetResult()
         $socket.ReceiveTimeout = 5000
         $socket.SendTimeout = 5000
         $stream = $socket.GetStream()
@@ -375,13 +377,28 @@ try {
                     throw ('Could not terminate owned process ' + $record.Name + '.')
                 }
             }
+            # Preserve process evidence even if an inherited output handle stays
+            # open while a native helper finishes its initial C# compilation.
+            $processEvidence = [ordered]@{
+                name = $record.Name
+                process_id = $record.ProcessId
+                exit_code = $record.Process.ExitCode
+                output_collected = $false
+            }
+            $Result.processes += $processEvidence
+            # The native worker allows ten seconds to initialize. Give its
+            # inherited pipes a bounded fifteen-second total exit/drain budget.
+            $pipeClock = [Diagnostics.Stopwatch]::StartNew()
             foreach ($pipe in @(@{ Task = $record.Output; Suffix = 'stdout' }, @{ Task = $record.ErrorOutput; Suffix = 'stderr' })) {
                 if ($null -ne $pipe.Task) {
-                    if (-not $pipe.Task.Wait(5000)) { throw 'An owned process output pipe did not close.' }
+                    $remaining = [Math]::Max(0, 15000 - [int]$pipeClock.ElapsedMilliseconds)
+                    if (-not $pipe.Task.Wait($remaining)) {
+                        throw ('An owned process ' + $pipe.Suffix + ' pipe did not close within the fifteen-second drain budget.')
+                    }
                     [IO.File]::WriteAllText((Join-Path $EvidencePath ($record.Name + '.' + $pipe.Suffix + '.log')), $pipe.Task.GetAwaiter().GetResult(), $Utf8)
                 }
             }
-            $Result.processes += [ordered]@{ name = $record.Name; process_id = $record.ProcessId; exit_code = $record.Process.ExitCode }
+            $processEvidence.output_collected = $true
         } catch {
             $CleanupFailures.Add($record.Name + ': ' + $_.Exception.Message)
         } finally {
