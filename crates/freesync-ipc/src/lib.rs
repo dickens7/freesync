@@ -183,6 +183,9 @@ impl IpcClient {
     }
 
     pub(crate) fn clear_deadline(&mut self) -> io::Result<()> {
+        // A completed response can arrive after an OS timeout's granularity or
+        // a scheduling delay. Recheck the total budget before accepting startup.
+        remaining_timeout(self.deadline, Duration::from_secs(5))?;
         self.deadline = None;
         self.reader
             .get_ref()

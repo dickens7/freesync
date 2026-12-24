@@ -411,7 +411,7 @@ mod tests {
     use super::*;
 
     use super::super::{FeatureStatus, PROTOCOL_VERSION, Request, Response, RuntimeInfo};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     fn mock_daemon(
@@ -516,11 +516,11 @@ mod tests {
         let mut client = probe_endpoint(
             &endpoint,
             "fixture",
-            Instant::now() + Duration::from_millis(100),
+            Instant::now() + Duration::from_secs(5),
         )
         .unwrap()
         .unwrap();
-        std::thread::sleep(Duration::from_millis(120));
+        assert!(client.deadline.is_none());
         assert_eq!(client.get_status().unwrap(), "ready");
         worker.join().unwrap();
     }
@@ -529,7 +529,6 @@ mod tests {
     fn handshake_and_runtime_share_one_absolute_deadline() {
         let (endpoint, worker) = mock_daemon(|mut stream| {
             assert!(matches!(request(&mut stream), Request::Hello { .. }));
-            std::thread::sleep(Duration::from_millis(70));
             reply(
                 &mut stream,
                 Response::HelloAck {
@@ -537,17 +536,52 @@ mod tests {
                 },
             );
             assert!(matches!(request(&mut stream), Request::GetRuntimeInfo));
-            std::thread::sleep(Duration::from_millis(70));
             reply(&mut stream, Response::RuntimeInfo { info: runtime() });
         });
-        let started = Instant::now();
-        let error = match probe_endpoint(&endpoint, "fixture", started + Duration::from_millis(100))
-        {
-            Err(error) => error,
-            Ok(_) => panic!("probe exceeded its deadline"),
-        };
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_millis(400));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = IpcClient::connect_endpoint(&endpoint, "fixture", Some(deadline)).unwrap();
+        // Inspect the same absolute value at each completed protocol stage.
+        // No fixed sleep must fit inside a 100 ms CI scheduling window.
+        assert_eq!(client.deadline, Some(deadline));
+        assert_eq!(client.get_runtime_info().unwrap().version, "fixture");
+        assert_eq!(client.deadline, Some(deadline));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn expired_startup_budget_cannot_be_cleared_or_restarted_for_runtime() {
+        let (endpoint, worker) = mock_daemon(|mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert!(matches!(request(&mut stream), Request::Hello { .. }));
+            reply(
+                &mut stream,
+                Response::HelloAck {
+                    daemon: "freesyncd".into(),
+                },
+            );
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
+        });
+        let mut client = IpcClient::connect_endpoint(
+            &endpoint,
+            "fixture",
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        // Simulate the budget expiring between phases without scheduler timing.
+        let expired = Instant::now() - Duration::from_secs(1);
+        client.deadline = Some(expired);
+        assert_eq!(
+            client.clear_deadline().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(client.deadline, Some(expired));
+        assert_eq!(
+            client.get_runtime_info().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
         worker.join().unwrap();
     }
 
