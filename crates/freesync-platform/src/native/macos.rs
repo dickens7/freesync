@@ -248,7 +248,8 @@ impl InputAdapter for MacInputAdapter {
     fn warp_cursor(&self, x: i32, y: i32) -> PlatformResult<()> {
         let point = CGPoint::new(x as f64, y as f64);
         CGDisplay::warp_mouse_cursor_position(point).map_err(|_| accessibility_error())?;
-        let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(true);
+        // Warping does not disassociate the mouse. Leave its association
+        // unchanged when recentering during an active handoff.
         *self
             .cursor
             .lock()
